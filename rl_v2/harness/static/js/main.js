@@ -9,6 +9,8 @@ import { initVisionPanel, resetVisionPanelPreference } from "./vision_panel.js";
 
 const THEME_KEY = "so101_harness_theme";
 let lastState = null;
+let statePollInFlight = false;
+let runsPollInFlight = false;
 
 function openEstopModal(s) {
   const modal = document.getElementById("estopModal");
@@ -31,7 +33,10 @@ function openStopEndModal(s) {
   const chkPaddle = document.getElementById("chkStopEndPaddleRemoved");
   const chkHand = document.getElementById("chkStopEndHandSupport");
   const btnRest = document.getElementById("btnStopReturnRest");
-  if (paddleWrap) paddleWrap.style.display = isReal && s.paddle_grasped && !s.dry_run ? "flex" : "none";
+  // Gate strictly on physical jaw state (gripper_holding), NOT wrist-cam red-rubber sight (paddle_grasped),
+  // so reaching a hand over the camera can NEVER hide the confirmation and open jaws mid-air!
+  const realHolding = !!(isReal && (s.gripper_holding || s.paddle_grasped) && !s.dry_run);
+  if (paddleWrap) paddleWrap.style.display = realHolding ? "flex" : "none";
   if (handWrap) handWrap.style.display = isRealLive ? "flex" : "none";
   if (chkPaddle) chkPaddle.checked = false;
   if (chkHand) chkHand.checked = false;
@@ -40,13 +45,29 @@ function openStopEndModal(s) {
 }
 
 async function pollStateOnce() {
+  if (statePollInFlight) return;
+  statePollInFlight = true;
   try {
     const s = await fetchState();
     lastState = s;
     renderState(s, {
       onEstopActivated: (st) => openEstopModal(st),
     });
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    statePollInFlight = false;
+  }
+}
+
+async function pollRunsSafe() {
+  if (runsPollInFlight) return;
+  runsPollInFlight = true;
+  try {
+    await pollRuns();
+  } catch (_) {
+  } finally {
+    runsPollInFlight = false;
+  }
 }
 
 function applyTheme(theme) {
@@ -123,7 +144,41 @@ function bindControls() {
     showToast(next === "en" ? "Switched UI to English" : "已切换为中文界面");
   });
 
-  // Stage 2: Prepare Mode Controls (Start Teleop -> Prepare Complete + SIM virtual drawer)
+  // Stage 2: 3-Entry Prepare Method Bar (Manual / Teleop / VLA[disabled]) + Lock & Lift + Teleop
+  const btnPrepManual = document.getElementById("btnPrepManual");
+  const btnPrepTeleop = document.getElementById("btnPrepTeleop");
+  const btnLockLiftReady = document.getElementById("btnLockLiftReady");
+  if (btnPrepManual) {
+    btnPrepManual.addEventListener("click", async () => {
+      const isRealEnergized = !!(
+        lastState &&
+        lastState.backend === "real" &&
+        lastState.torque_enabled &&
+        !lastState.dry_run
+      );
+      let handSupported = false;
+      if (isRealEnergized) {
+        handSupported = window.confirm(
+          "真机当前处于上电状态！切回 Manual（未上电卸力）前，请确认您已单手托稳机械臂与球拍？"
+        );
+        if (!handSupported) return;
+      }
+      await sendCmd("set_prepare_method", { method: "manual", hand_supported: handSupported }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  if (btnPrepTeleop) {
+    btnPrepTeleop.addEventListener("click", async () => {
+      await sendCmd("set_prepare_method", { method: "teleop" }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  if (btnLockLiftReady) {
+    btnLockLiftReady.addEventListener("click", async () => {
+      await sendCmd("lock_and_lift_to_ready", {}, { toast: true });
+      await pollStateOnce();
+    });
+  }
   document.getElementById("btnStartTeleop").addEventListener("click", async () => {
     await sendCmd("teleop", {}, { toast: true });
     await pollStateOnce();
@@ -143,7 +198,42 @@ function bindControls() {
     await pollStateOnce();
   });
 
-  // Stage 3: RL Mode Strictly 2 Buttons (Start RL Mode / Cancel RL Mode)
+  // Stage 3: Dual RL Mode Selector (Balance vs Juggling) + Strictly 2 Action Buttons
+  const btnRlTaskBalance = document.getElementById("btnRlTaskBalance");
+  const btnRlTaskJuggle = document.getElementById("btnRlTaskJuggle");
+  const btnRhySteady = document.getElementById("btnRhySteady");
+  const btnRhyCont = document.getElementById("btnRhyCont");
+  const chkJuggleTape = document.getElementById("chkJuggleTape");
+  if (btnRlTaskBalance) {
+    btnRlTaskBalance.addEventListener("click", async () => {
+      await sendCmd("set_rl_task_mode", { task_mode: "balance" }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  if (btnRlTaskJuggle) {
+    btnRlTaskJuggle.addEventListener("click", async () => {
+      await sendCmd("set_rl_task_mode", { task_mode: "juggle" }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  if (btnRhySteady) {
+    btnRhySteady.addEventListener("click", async () => {
+      await sendCmd("set_juggle_rhythm", { rhythm: "steady_pop" }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  if (btnRhyCont) {
+    btnRhyCont.addEventListener("click", async () => {
+      await sendCmd("set_juggle_rhythm", { rhythm: "rhythm_juggle" }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  if (chkJuggleTape) {
+    chkJuggleTape.addEventListener("change", async (e) => {
+      await sendCmd("confirm_juggle_tape", { confirmed: !!e.target.checked }, { toast: false });
+      await pollStateOnce();
+    });
+  }
   document.getElementById("btnStartRlMode").addEventListener("click", async () => {
     await sendCmd("start_rl_mode", {}, { toast: true });
     await pollStateOnce();
@@ -153,7 +243,121 @@ function bindControls() {
     await pollStateOnce();
   });
 
+  // v0.7.0: Force Fault-Tolerant Torque Release (Motor Dashboard Header)
+  const btnForceRel = document.getElementById("btnForceReleaseTorque");
+  if (btnForceRel) {
+    btnForceRel.addEventListener("click", async () => {
+      const isReal = !!(lastState && lastState.backend === "real" && !lastState.dry_run);
+      const anyOn = !!(
+        lastState &&
+        (lastState.torque_enabled ||
+          (Array.isArray(lastState.motor_torque_on) && lastState.motor_torque_on.some(Boolean)))
+      );
+      if (isReal && anyOn) {
+        const ok = window.confirm(
+          "即将向全部 6 颗舵机发送容错卸力（Torque_Enable=0）并核验读回，请确认已单手托稳机械臂与球拍？"
+        );
+        if (!ok) return;
+      }
+      await sendCmd("force_release_torque", { hand_supported: true }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+
+  // v0.7.0: Top-Cam PiP Toggle
+  const btnTopPip = document.getElementById("btnToggleTopPip");
+  const topCamPip = document.getElementById("topCamPip");
+  if (btnTopPip && topCamPip) {
+    btnTopPip.addEventListener("click", () => {
+      const shown = topCamPip.style.display === "block";
+      topCamPip.style.display = shown ? "none" : "block";
+      topCamPip.dataset.userToggled = shown ? "off" : "on";
+      btnTopPip.classList.toggle("active", !shown);
+    });
+  }
+
+  // v0.7.0: Multi-Policy Hot-Switchers & Juggle Sensor Fusion Mode
+  const selBalPol = document.getElementById("selBalancePolicy");
+  if (selBalPol) {
+    selBalPol.addEventListener("change", async (e) => {
+      await sendCmd("select_balance_policy", { key: e.target.value }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  const selJugPol = document.getElementById("selJugglePolicy");
+  if (selJugPol) {
+    selJugPol.addEventListener("change", async (e) => {
+      await sendCmd("select_juggle_policy", { key: e.target.value }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  const btnSensorWrist = document.getElementById("btnSensorWrist");
+  const btnSensorDual = document.getElementById("btnSensorDual");
+  if (btnSensorWrist) {
+    btnSensorWrist.addEventListener("click", async () => {
+      await sendCmd("set_juggle_sensor_mode", { sensor_mode: "wrist_only" }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  if (btnSensorDual) {
+    btnSensorDual.addEventListener("click", async () => {
+      await sendCmd("set_juggle_sensor_mode", { sensor_mode: "wrist_top_fusion" }, { toast: true });
+      if (topCamPip && topCamPip.dataset.userToggled !== "off") {
+        topCamPip.style.display = "block";
+        if (btnTopPip) btnTopPip.classList.add("active");
+      }
+      await pollStateOnce();
+    });
+  }
+
+  // v0.7.0: 5-DoF Level Trim, Save/Reset Bench Level Zero & Vision Center Zero
+  document.querySelectorAll("[data-trim-dp], [data-trim-dr], [data-trim-dz]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const payload = {
+        dpitch_deg: Number(btn.dataset.trimDp || 0),
+        droll_deg: Number(btn.dataset.trimDr || 0),
+        dz_mm: Number(btn.dataset.trimDz || 0),
+      };
+      await sendCmd("level_trim", payload, { toast: true });
+      await pollStateOnce();
+    });
+  });
+  const btnSaveLevel = document.getElementById("btnSaveLevelReady");
+  if (btnSaveLevel) {
+    btnSaveLevel.addEventListener("click", async () => {
+      await sendCmd("save_level_ready", {}, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  const btnResetLevel = document.getElementById("btnResetLevelReady");
+  if (btnResetLevel) {
+    btnResetLevel.addEventListener("click", async () => {
+      await sendCmd("reset_level_ready", {}, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  const btnCalVis = document.getElementById("btnCalibVisZero");
+  if (btnCalVis) {
+    btnCalVis.addEventListener("click", async () => {
+      await sendCmd("calibrate_vision_center", { reset: false }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  const btnResetVis = document.getElementById("btnResetVisZero");
+  if (btnResetVis) {
+    btnResetVis.addEventListener("click", async () => {
+      await sendCmd("calibrate_vision_center", { reset: true }, { toast: true });
+      await pollStateOnce();
+    });
+  }
+
   // Mapper & Auto-10s controls inside ? Help modal
+  const segCnnV3 = document.getElementById("segCnnV3");
+  if (segCnnV3) {
+    segCnnV3.addEventListener("click", () =>
+      sendCmd("set_mapper", { mapper_type: "cnn_v3" }, { toast: true })
+    );
+  }
   document.getElementById("segPoly2").addEventListener("click", () =>
     sendCmd("set_mapper", { mapper_type: "poly2" }, { toast: true })
   );
@@ -212,10 +416,15 @@ function bindControls() {
   });
 
   document.getElementById("btnStopReturnRest").addEventListener("click", async () => {
-    const isRealGrasped = !!(lastState && lastState.backend === "real" && lastState.paddle_grasped && !lastState.dry_run);
-    const paddleRemoved = !isRealGrasped || !!document.getElementById("chkStopEndPaddleRemoved").checked;
-    if (isRealGrasped && !paddleRemoved) {
-      showAlert("真机当前仍夹持球拍，请先单手取下球拍并勾选确认框后再回 REST！");
+    const isRealHolding = !!(
+      lastState &&
+      lastState.backend === "real" &&
+      (lastState.gripper_holding || lastState.paddle_grasped) &&
+      !lastState.dry_run
+    );
+    const paddleRemoved = !isRealHolding || !!document.getElementById("chkStopEndPaddleRemoved").checked;
+    if (isRealHolding && !paddleRemoved) {
+      showAlert("真机当前夹爪处于闭合并可能持拍，请先单手取下球拍并勾选确认框后再回 REST！");
       return;
     }
     const res = await sendCmd("return_to_rest", { paddle_removed: paddleRemoved, torque_off_on_done: true }, { toast: true });
@@ -257,7 +466,7 @@ function bindControls() {
       toggleTheme();
       return;
     }
-    if (e.code === "Space" && lastState && lastState.connected) {
+    if (e.code === "Space" && !e.repeat && lastState && lastState.connected) {
       e.preventDefault();
       triggerEstop();
     }
@@ -278,14 +487,14 @@ function bootstrap() {
       resetRunsCache();
       resetVisionPanelPreference();
       await pollStateOnce();
-      await pollRuns();
+      await pollRunsSafe();
     },
   });
 
   pollStateOnce();
-  pollRuns();
+  pollRunsSafe();
   setInterval(pollStateOnce, 140);
-  setInterval(pollRuns, 800);
+  setInterval(pollRunsSafe, 800);
 }
 
 bootstrap();

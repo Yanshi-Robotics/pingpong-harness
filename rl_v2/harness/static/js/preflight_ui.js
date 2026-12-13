@@ -185,11 +185,20 @@ export function initPreflightUI({ getLastState, onSessionChanged }) {
     }
   };
 
+  let connectInFlight = false;
   const connectSelected = async (dryRun = false) => {
-    if (!selectedTarget) return;
-    const btn = dryRun ? document.getElementById("btnConnectDryRun") : document.getElementById("btnConnectPrimary");
+    if (!selectedTarget || connectInFlight || preflightInFlight) return;
+    connectInFlight = true;
+    const btnPrimary = document.getElementById("btnConnectPrimary");
+    const btnDry = document.getElementById("btnConnectDryRun");
+    const btnReprobe = document.getElementById("btnReprobe");
+    const btnPickSim = document.getElementById("btnPickSim");
+    const btnPickReal = document.getElementById("btnPickReal");
+    const btn = dryRun ? btnDry : btnPrimary;
     const origTxt = btn.textContent;
-    btn.disabled = true;
+    [btnPrimary, btnDry, btnReprobe, btnPickSim, btnPickReal].forEach((b) => {
+      if (b) b.disabled = true;
+    });
     btn.textContent = selectedTarget === "sim" ? "正在启动 SIM..." : dryRun ? "进入体检..." : "连接真机中...";
     try {
       const payload = { mode: selectedTarget, dry_run: !!dryRun };
@@ -211,9 +220,16 @@ export function initPreflightUI({ getLastState, onSessionChanged }) {
     } catch (e) {
       showAlert("连接请求异常：" + e);
     } finally {
+      connectInFlight = false;
       btn.textContent = origTxt;
+      const curSt = getLastState();
+      const connectedNow = !!(curSt && curSt.connected);
       const canGo = !!(lastPreflight && (lastPreflight.can_connect ?? lastPreflight.can_enter_real ?? lastPreflight.can_enter_sim));
-      btn.disabled = !canGo;
+      if (btnPrimary) btnPrimary.disabled = connectedNow || !canGo;
+      if (btnDry) btnDry.disabled = connectedNow || !canGo;
+      if (btnReprobe) btnReprobe.disabled = false;
+      if (btnPickSim) btnPickSim.disabled = connectedNow;
+      if (btnPickReal) btnPickReal.disabled = connectedNow;
     }
   };
 

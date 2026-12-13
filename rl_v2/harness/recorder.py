@@ -116,8 +116,8 @@ class AsyncRunRecorder:
         except Exception:
             self._summaries = []
 
-    def start_run(self, run_id: int) -> None:
-        self._enqueue(("start", int(run_id)))
+    def start_run(self, run_id: int, meta: dict[str, Any] | None = None) -> None:
+        self._enqueue(("start", (int(run_id), dict(meta) if meta else {})))
 
     def push_tick(
         self,
@@ -270,6 +270,7 @@ class AsyncRunRecorder:
 
     def _worker(self) -> None:
         active_id: int | None = None
+        active_meta: dict[str, Any] = {}
         buf: dict[str, list] = {}
         w_wrist: cv2.VideoWriter | None = None
         w_top: cv2.VideoWriter | None = None
@@ -297,7 +298,12 @@ class AsyncRunRecorder:
 
             if kind == "start":
                 _release_writers()
-                active_id = int(payload)
+                if isinstance(payload, tuple):
+                    active_id = int(payload[0])
+                    active_meta = dict(payload[1]) if isinstance(payload[1], dict) else {}
+                else:
+                    active_id = int(payload)
+                    active_meta = {}
                 wrist_raw_path = None
                 top_raw_path = None
                 buf = {
@@ -313,13 +319,14 @@ class AsyncRunRecorder:
                         "current_ma",
                         "load_pct",
                         "temp_c",
+                        "blade_fk",
                     )
                 }
 
             elif kind == "tick" and active_id is not None:
                 td, f_wrist, f_top = payload
                 for k in buf:
-                    if k in td:
+                    if k in td and td[k] is not None:
                         buf[k].append(td[k])
                 if f_wrist is not None:
                     if w_wrist is None:
@@ -350,7 +357,7 @@ class AsyncRunRecorder:
 
                 if buf and buf.get("t_s"):
                     npz_path = self.session_dir / f"run_{rid:03d}.npz"
-                    np.savez_compressed(npz_path, **{k: np.asarray(v) for k, v in buf.items()})
+                    np.savez_compressed(npz_path, **{k: np.asarray(v) for k, v in buf.items() if v})
                 buf = {}
                 active_id = None
                 row = asdict(summary)
@@ -360,6 +367,10 @@ class AsyncRunRecorder:
                 row["has_wrist_mp4"] = wrist_final.is_file()
                 row["has_top_mp4"] = top_final.is_file()
                 row["video_codec"] = codec
+                for mk, mv in active_meta.items():
+                    if mk not in row:
+                        row[mk] = mv
+                active_meta = {}
                 with self._lock:
                     self._summaries.append(row)
                     self._flush_index_locked()

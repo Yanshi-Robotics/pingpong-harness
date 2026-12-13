@@ -1,10 +1,10 @@
 {
   "empty_hover_frames_tested": 474,
   "empty_blade_detected": 474,
-  "empty_glare_false_positives": 1,
-  "empty_glare_fp_rate_pct": 0.21,
+  "empty_glare_false_positives": 3,
+  "empty_glare_fp_rate_pct": 0.63,
   "ball_window_frames_tested": 408,
-  "ball_detected_frames": 87,
+  "ball_detected_frames": 82,
   "overall_blade_detection_rate_pct": 100.0,
   "ball_tracks": [
     {
@@ -12,17 +12,17 @@
       "ep": 2,
       "detected_frames": 25,
       "time_span_s": [
-        58.37,
+        55.03,
         59.2
       ],
       "radius_px_median": 42.9,
       "u_range": [
-        -0.165,
+        -0.886,
         0.24
       ],
       "v_range": [
-        -0.829,
-        0.445
+        -0.927,
+        0.459
       ]
     },
     {
@@ -31,34 +31,34 @@
       "detected_frames": 32,
       "time_span_s": [
         31.8,
-        33.1
+        32.83
       ],
-      "radius_px_median": 31.6,
+      "radius_px_median": 31.9,
       "u_range": [
         -0.362,
-        0.837
+        0.995
       ],
       "v_range": [
         -0.853,
-        0.093
+        0.079
       ]
     },
     {
       "dataset": "cn2_real2sim_10ep_120s_20261203",
       "ep": 1,
-      "detected_frames": 30,
+      "detected_frames": 25,
       "time_span_s": [
         44.8,
         45.87
       ],
-      "radius_px_median": 35.1,
+      "radius_px_median": 34.9,
       "u_range": [
         -0.653,
-        0.562
+        0.579
       ],
       "v_range": [
         -0.636,
-        0.571
+        0.608
       ]
     }
   ],

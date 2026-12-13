@@ -37,6 +37,11 @@ from gripper_guard import (
     ArmSafetyGuard,
     GripperGuardConfig,
     configure_safe_follower_registers,
+    decode_present_current_ma,
+    decode_present_load_pct,
+    decode_present_velocity_raw,
+    safe_disable_torque_all,
+    safe_enable_torque_staggered,
 )
 
 REGISTER_SNAPSHOT_KEYS = (
@@ -213,7 +218,8 @@ def main() -> None:
                 "Align Leader to Follower's Rest posture before enabling torque."
             )
 
-        # Safe register setup: F1-F5 crisp P=32/D=32, F6 derated P=16 Torque_Limit=300
+        # Safe register setup: read-before-write F1-F5 P=32/D=32, F6 derated P=16 Torque_Limit=300
+        # Leaves torque OFF so safe_enable_torque_staggered latches Goal_Position with per-motor ACK first!
         applied_regs = configure_safe_follower_registers(
             follower.bus,
             arm_kp=args.kp,
@@ -221,10 +227,13 @@ def main() -> None:
             gripper_kp=args.gripper_kp,
             gripper_kd=args.kd,
             gripper_torque_limit=args.gripper_torque_limit,
+            enable_torque_on_exit=False,
         )
-        # Write Goal_Position = Present_Position BEFORE torque enable so zero snap jump occurs
-        follower.bus.sync_write("Goal_Position", {m: float(f_pos[m]) for m in ALL_JOINTS})
-        follower.bus.enable_torque()
+        safe_enable_torque_staggered(
+            follower.bus,
+            f_pos,
+            gripper_torque_limit=args.gripper_torque_limit,
+        )
         post_snap = _snapshot_registers(follower.bus)
 
         args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -301,9 +310,9 @@ def main() -> None:
                     ld_raw = follower.bus.sync_read("Present_Load", normalize=False)
                     cur_raw = follower.bus.sync_read("Present_Current", normalize=False)
 
-                    load_vec = np.array([_decode_signed_10bit(ld_raw[m]) * 0.1 for m in ALL_JOINTS], dtype=np.float64)
-                    vel_vec = np.array([_decode_signed_10bit(v_raw[m]) for m in ALL_JOINTS], dtype=np.float64)
-                    cur_vec = np.array([float(int(cur_raw[m]) & 0xFFFF) * 6.5 for m in ALL_JOINTS], dtype=np.float64)
+                    load_vec = np.array([decode_present_load_pct(ld_raw[m]) for m in ALL_JOINTS], dtype=np.float64)
+                    vel_vec = np.array([decode_present_velocity_raw(v_raw[m]) for m in ALL_JOINTS], dtype=np.float64)
+                    cur_vec = np.array([decode_present_current_ma(cur_raw[m]) for m in ALL_JOINTS], dtype=np.float64)
 
                     if tick % 6 == 0:
                         vt = follower.bus.sync_read("Present_Voltage", normalize=False)
@@ -375,8 +384,11 @@ def main() -> None:
             ep_done += 1
 
         input("\n[SAFE TEARDOWN] Slowly return Leader to Rest pose so Follower rests on desk, then press Enter to disable torque: ")
-        follower.bus.disable_torque()
-        print("[OK] Torque disabled safely.")
+        failed_off = safe_disable_torque_all(follower.bus)
+        if failed_off:
+            print(f"[WARN] Some motors failed torque-off: {failed_off}", flush=True)
+        else:
+            print("[OK] Torque disabled safely.")
     finally:
         for g in cams.values():
             g.close()

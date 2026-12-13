@@ -7,30 +7,50 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # 1. Resolve Python interpreter in standard open-source priority order:
 #    HARNESS_PYTHON -> active $VIRTUAL_ENV -> active $CONDA_PREFIX -> repo .venv
-#    -> sibling VLA .venv -> legacy balance/.venv -> system python3
+#    -> repo real2sim/.venv -> sibling VLA .venv -> legacy balance/.venv -> system python3
+#    Skips empty/incomplete venvs automatically so a stray bare .venv never blocks launch.
+has_core_deps() {
+  "$1" -c "import mujoco, cv2, torch, numpy" >/dev/null 2>&1
+}
+
 resolve_python() {
   local cand=""
+  local first_existing=""
   if [[ -n "${HARNESS_PYTHON:-}" ]] && [[ -x "${HARNESS_PYTHON}" ]]; then
     echo "${HARNESS_PYTHON}"
     return 0
   fi
   if [[ -n "${VIRTUAL_ENV:-}" ]] && [[ -x "${VIRTUAL_ENV}/bin/python" ]]; then
-    echo "${VIRTUAL_ENV}/bin/python"
-    return 0
+    if has_core_deps "${VIRTUAL_ENV}/bin/python"; then
+      echo "${VIRTUAL_ENV}/bin/python"
+      return 0
+    fi
+    first_existing="${VIRTUAL_ENV}/bin/python"
   fi
   if [[ -n "${CONDA_PREFIX:-}" ]] && [[ -x "${CONDA_PREFIX}/bin/python" ]]; then
-    echo "${CONDA_PREFIX}/bin/python"
-    return 0
+    if has_core_deps "${CONDA_PREFIX}/bin/python"; then
+      echo "${CONDA_PREFIX}/bin/python"
+      return 0
+    fi
+    [[ -z "$first_existing" ]] && first_existing="${CONDA_PREFIX}/bin/python"
   fi
   for cand in \
     "$REPO_ROOT/.venv/bin/python" \
+    "$REPO_ROOT/real2sim/.venv/bin/python" \
     "$REPO_ROOT/../Lets-Build-Robots-S1-SO101-VLA/.venv/bin/python" \
     "$REPO_ROOT/balance/.venv/bin/python"; do
     if [[ -x "$cand" ]]; then
-      echo "$cand"
-      return 0
+      if has_core_deps "$cand"; then
+        echo "$cand"
+        return 0
+      fi
+      [[ -z "$first_existing" ]] && first_existing="$cand"
     fi
   done
+  if [[ -n "$first_existing" ]]; then
+    echo "$first_existing"
+    return 0
+  fi
   command -v python3 || echo "python3"
 }
 

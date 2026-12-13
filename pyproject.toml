@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "so101-pingpong-rl"
-version = "0.2.0"
-description = "SO-101 5V Ping-Pong Balancing RL Sim2Real stack, Real2Sim calibration, and interactive Web Test Harness (YINHE CN-2 CS direct grasp)."
+name = "pingpong-harness"
+version = "0.7.0"
+description = "SO-101 5V Ping-Pong RL Sim2Real stack, Real2Sim calibration, and interactive Web Test Harness (YINHE CN-2 CS direct grasp)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10,<3.14"
@@ -57,16 +57,18 @@ dev = [
   "ruff>=0.6",
 ]
 all = [
-  "so101-pingpong-rl[hardware,weights,dev]",
+  "pingpong-harness[hardware,weights,dev]",
 ]
 
 [project.scripts]
+pingpong-harness = "rl_v2.harness.app:main"
 so101-balance-harness = "rl_v2.harness.app:main"
+pingpong-download-weights = "rl_v2.weights_cli:main"
 so101-download-weights = "rl_v2.weights_cli:main"
 
 [project.urls]
-Homepage = "https://github.com/Yanshi-Robotics/Lets-Build-Robots-S1-SO101-PingPong-RL-Sim2Real"
-Repository = "https://github.com/Yanshi-Robotics/Lets-Build-Robots-S1-SO101-PingPong-RL-Sim2Real"
+Homepage = "https://github.com/Yanshi-Robotics/pingpong-harness"
+Repository = "https://github.com/Yanshi-Robotics/pingpong-harness"
 Models = "https://huggingface.co/yanshi-robotics/so101-ppo-cn2-direct-grasp-v2-20261203"
 Curriculum = "https://www.yanshirobotics.com/learn/lets-build-robots/season-1"
 

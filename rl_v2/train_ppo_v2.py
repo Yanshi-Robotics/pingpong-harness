@@ -48,15 +48,23 @@ def eval_validation_seeds(
     n_put = max(4, val_episodes // 2)
     n_drop = max(4, val_episodes - n_put)
 
-    def _run_split(n_eps: int, split_seed: int, fixed_h: float | None, drop_prob: float, bounce_sr: tuple[float, float] | None):
+    def _run_split(
+        n_eps: int,
+        split_seed: int,
+        fixed_h: float | None,
+        drop_prob: float,
+        bounce_sr: tuple[float, float] | None,
+        eval_edge: bool = False,
+    ):
         kw = dict(env_kwargs)
         kw["dr_scale"] = float(val_dr)
         kw["domain_rand"] = True
         kw["drop_prob"] = drop_prob
         kw["fixed_drop_height_m"] = fixed_h
         kw["fixed_bounce_solref"] = bounce_sr
+        kw["eval_edge_mode"] = eval_edge
         env = CN2DirectGraspEnv(**kw, seed=split_seed)
-        succ, lens, sats, clips, settles = [], [], [], [], []
+        succ, lens, sats, clips, settles, chatters = [], [], [], [], [], []
         try:
             for i in range(n_eps):
                 lat = lats[i % len(lats)]
@@ -72,19 +80,46 @@ def eval_validation_seeds(
                         sats.append(float(info["elbow_sat_ratio"]))
                         clips.append(float(info["wrist_clip_ratio"]))
                         settles.append(float(info.get("settled_ratio", 0.0)))
+                        if int(info.get("settled_action_ticks", 0)) > 5:
+                            chatters.append(float(info.get("settled_action_delta_rms", 0.0)))
                         break
         finally:
             env.close()
-        return succ, lens, sats, clips, settles
+        return succ, lens, sats, clips, settles, chatters
 
-    s_p, l_p, sat_p, cl_p, st_p = _run_split(n_put, seed_base, fixed_h=0.003, drop_prob=0.0, bounce_sr=(0.010, 0.22))
-    s_d, l_d, sat_d, cl_d, st_d = _run_split(n_drop, seed_base + 50_000, fixed_h=None, drop_prob=1.0, bounce_sr=(0.010, 0.16))
+    is_v3 = bool(env_kwargs.get("v3_edge_sim2real", False))
+    if is_v3:
+        n_each = max(4, val_episodes // 3)
+        s_p, l_p, sat_p, cl_p, st_p, ch_p = _run_split(n_each, seed_base, fixed_h=0.003, drop_prob=0.0, bounce_sr=(0.010, 0.22))
+        s_d, l_d, sat_d, cl_d, st_d, ch_d = _run_split(n_each, seed_base + 50_000, fixed_h=None, drop_prob=1.0, bounce_sr=(0.010, 0.16))
+        s_e, l_e, sat_e, cl_e, st_e, ch_e = _run_split(n_each, seed_base + 100_000, fixed_h=0.004, drop_prob=0.0, bounce_sr=(0.010, 0.22), eval_edge=True)
+        put_rate = float(np.mean(s_p)) if s_p else 0.0
+        drop_rate = float(np.mean(s_d)) if s_d else 0.0
+        edge_rate = float(np.mean(s_e)) if s_e else 0.0
+        all_ch = ch_p + ch_d + ch_e
+        return {
+            "val_success": (put_rate + drop_rate + edge_rate) / 3.0,
+            "val_putdown_success": put_rate,
+            "val_drop_success": drop_rate,
+            "val_edge_success": edge_rate,
+            "val_chatter_rms": float(np.mean(all_ch)) if all_ch else 0.0,
+            "val_settled_ratio": float(np.mean(st_p + st_d + st_e)) if (st_p or st_d or st_e) else 0.0,
+            "val_len": float(np.mean(l_p + l_d + l_e)) if (l_p or l_d or l_e) else 0.0,
+            "val_elbow_sat": float(np.mean(sat_p + sat_d + sat_e)) if (sat_p or sat_d or sat_e) else 0.0,
+            "val_wrist_clip": float(np.mean(cl_p + cl_d + cl_e)) if (cl_p or cl_d or cl_e) else 0.0,
+        }
+
+    s_p, l_p, sat_p, cl_p, st_p, ch_p = _run_split(n_put, seed_base, fixed_h=0.003, drop_prob=0.0, bounce_sr=(0.010, 0.22))
+    s_d, l_d, sat_d, cl_d, st_d, ch_d = _run_split(n_drop, seed_base + 50_000, fixed_h=None, drop_prob=1.0, bounce_sr=(0.010, 0.16))
     put_rate = float(np.mean(s_p)) if s_p else 0.0
     drop_rate = float(np.mean(s_d)) if s_d else 0.0
+    all_ch = ch_p + ch_d
     return {
         "val_success": 0.5 * (put_rate + drop_rate),
         "val_putdown_success": put_rate,
         "val_drop_success": drop_rate,
+        "val_edge_success": float("nan"),
+        "val_chatter_rms": float(np.mean(all_ch)) if all_ch else 0.0,
         "val_settled_ratio": float(np.mean(st_p + st_d)) if (st_p or st_d) else 0.0,
         "val_len": float(np.mean(l_p + l_d)) if (l_p or l_d) else 0.0,
         "val_elbow_sat": float(np.mean(sat_p + sat_d)) if (sat_p or sat_d) else 0.0,
@@ -117,6 +152,13 @@ def main() -> None:
     p.add_argument("--drop-max-mm", type=float, default=120.0, help="Max vertical drop height above rubber (mm)")
     p.add_argument("--no-bounce-dr", action="store_true")
     p.add_argument("--no-parallax-noise", action="store_true")
+    p.add_argument("--v3-edge-sim2real", action="store_true", help="Enable V3 full-blade edge recovery + zoned 5V anti-chatter + backlash/5V-sag DR")
+    p.add_argument("--v3-quiet-5v", action="store_true", help="Enable V3 quiet-5V shaping (stronger center damping + elbow torque headroom penalty)")
+    p.add_argument("--wide-grasp", action="store_true", help="Enable V4 wide grasp pitch (-8..+24 deg -> 16..48 deg) & roll (+-10 deg) DR")
+    p.add_argument("--grasp-pitch-min", type=float, default=-8.0)
+    p.add_argument("--grasp-pitch-max", type=float, default=24.0)
+    p.add_argument("--grasp-roll-max", type=float, default=10.0)
+    p.add_argument("--mix-high-margin-ready", action="store_true", help="Mix REAL_HIGH_MARGIN_READY_Q_DEG (21 deg margin) into episode home poses")
     p.add_argument("--init-from", type=Path, default=None, help="Optional pretrained controller .pt for warm-start fine-tuning")
     p.add_argument("--init-std-floor", type=float, default=0.32, help="Minimum exploration std when warm-starting")
     p.add_argument("--critic-warmup-iters", type=int, default=20, help="Value-only warmup iters when warm-starting (protects pretrained actor)")
@@ -173,6 +215,11 @@ def main() -> None:
         drop_max_height_m=a.drop_max_mm * 1e-3,
         bounce_dr=not a.no_bounce_dr,
         parallax_noise=not a.no_parallax_noise,
+        v3_edge_sim2real=bool(a.v3_edge_sim2real),
+        v3_quiet_5v=bool(a.v3_quiet_5v),
+        grasp_pitch_range_deg=(a.grasp_pitch_min, a.grasp_pitch_max) if a.wide_grasp else None,
+        grasp_roll_range_deg=(-a.grasp_roll_max, a.grasp_roll_max) if a.wide_grasp else None,
+        mix_high_margin_ready=bool(a.mix_high_margin_ready),
         light_model=True,
     )
     vec = VecCN2Env(a.workers, a.envs_per_worker, seed=a.seed * 100_000 + start_it * 31, **env_kwargs)
@@ -199,8 +246,8 @@ def main() -> None:
     fieldnames = [
         "iter", "steps", "fps", "dr_scale", "lr", "std", "pg", "vf", "ent", "kl", "clipfrac",
         "ep_return", "ep_len", "train_success", "train_elbow_sat", "train_wrist_clip",
-        "val_success", "val_putdown_success", "val_drop_success", "val_settled_ratio",
-        "val_len", "val_elbow_sat", "val_wrist_clip",
+        "val_success", "val_putdown_success", "val_drop_success", "val_edge_success",
+        "val_chatter_rms", "val_settled_ratio", "val_len", "val_elbow_sat", "val_wrist_clip",
     ]
     if ckpt and log_path.exists():
         csv_f = open(log_path, "a", newline="", encoding="utf-8")
@@ -303,6 +350,8 @@ def main() -> None:
                 "val_success": float("nan"),
                 "val_putdown_success": float("nan"),
                 "val_drop_success": float("nan"),
+                "val_edge_success": float("nan"),
+                "val_chatter_rms": float("nan"),
                 "val_settled_ratio": float("nan"),
                 "val_len": float("nan"),
                 "val_elbow_sat": float("nan"),
@@ -359,10 +408,12 @@ def main() -> None:
 
             if it == 1 or it % 25 == 0 or do_val:
                 eta_min = (time.time() - t0) / max(1, it - start_it) * (a.iters - it) / 60.0
+                edge_str = f" edge={val_metrics['val_edge_success']:.2f}" if a.v3_edge_sim2real else ""
+                ch_str = f" ch={val_metrics['val_chatter_rms']:.2f}" if a.v3_edge_sim2real else ""
                 val_str = (
                     f" | VAL succ={val_metrics['val_success']:.2f} "
-                    f"(put={val_metrics['val_putdown_success']:.2f} drop={val_metrics['val_drop_success']:.2f} "
-                    f"settle={val_metrics['val_settled_ratio']*100:.0f}%) "
+                    f"(put={val_metrics['val_putdown_success']:.2f} drop={val_metrics['val_drop_success']:.2f}{edge_str} "
+                    f"settle={val_metrics['val_settled_ratio']*100:.0f}%{ch_str}) "
                     f"len={val_metrics['val_len']:.0f} sat={val_metrics['val_elbow_sat']*100:.1f}%"
                     if do_val
                     else ""

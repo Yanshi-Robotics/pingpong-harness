@@ -26,22 +26,22 @@
 
 ## 二、交互测试台 `rl_v2/harness/` 使用手册
 
-### 1. 启动命令（默认 `STANDBY` 待机启动页）
+### 1. 统一启动命令（SIM / REAL 共用，默认 `Select Mode` 待机页）
 
 ```bash
-# 推荐：安装后直接启动（无参数默认进入 STANDBY，零串口/零相机/零 MuJoCo 占用）
+# 统一入口：无参数直接启动（零串口/零相机/零 MuJoCo 占用，在网页内选 SIM 或 REAL）
 so101-balance-harness
 
-# 或使用跨平台脚本（自动查找 venv / conda 与 MUJOCO_GL）
+# 或使用跨平台便携脚本（自动查找 venv / conda 与 MUJOCO_GL）
 ./scripts/launch_balance_harness.sh            # Linux / macOS
 python scripts/launch_balance_harness.py       # Linux / macOS / Windows
 
-# 也可通过命令行参数直连指定模式：
-so101-balance-harness --mode sim --leader-port ""
-so101-balance-harness --mode real --dry-run --cameras configs/cameras.json
+# 进阶可选参数（仅多 venv / 自定义端口 / 显式屏蔽实体主臂时使用）：
+# HARNESS_PYTHON=/path/to/python ./scripts/launch_balance_harness.sh --port 8181
+# so101-balance-harness --leader-port ""
 ```
 
-启动后在浏览器打开 **`http://127.0.0.1:8180/`**（仅监听本机回环，按 `Ctrl+C` 安全退出）。
+启动后自动探测主臂状态（插上已标定实体主臂则 SIM 自动只读挂接、REAL 用于遥操；未插主臂则 SIM 自动回退网页虚拟滑块与快捷摆拍），在浏览器打开 **`http://127.0.0.1:8180/`**（仅监听本机回环，按 `Ctrl+C` 安全退出）。
 
 ### 2. 三段式工作台状态机（`capabilities.py` 前后端单源真值）
 

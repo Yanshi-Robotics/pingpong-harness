@@ -21,6 +21,13 @@ from rl_v2.harness.config import SIM_REST_GRIP_PCT, SIM_REST_Q_DEG
 
 # Smooth cradle drop-off joint pose for SIM when releasing the 118 g paddle back onto the desk cradle
 SIM_CRADLE_PLACE_Q_DEG: tuple[float, float, float, float, float] = (0.0, -34.0, 56.0, 48.0, -85.0)
+# Calibrated level Ready pose from configs/cn2_paddle_default.json (SIM XML nominal: grasp_pitch=24.17 deg)
+CALIBRATED_READY_Q_DEG: tuple[float, float, float, float, float] = (0.0, -64.47, 16.0, 72.63, -85.89)
+# Gravity-sag-compensated SIM Ready ctrl target so 118 g paddle settles to <0.6 deg dead-level in MuJoCo HOLD
+SIM_SAG_COMP_READY_Q_DEG: tuple[float, float, float, float, float] = (0.0, -65.43, 13.15, 70.83, -85.88)
+# High-margin REAL default Ready pose: sl+ef=-30 deg, sum=+34 deg (centered for real 25-45 deg manual grasp),
+# wrist_flex=+64 deg (21 deg margin below +85 deg soft stop!), wrist_roll=-78 deg (matches +9.45 deg physical offset).
+REAL_HIGH_MARGIN_READY_Q_DEG: tuple[float, float, float, float, float] = (0.0, -68.0, 38.0, 64.0, -78.0)
 
 
 @dataclass(frozen=True)
@@ -88,11 +95,13 @@ class System0RetractPlanner:
         *,
         is_sim_holding_paddle: bool = False,
         open_gripper_first: bool = False,
+        keep_gripper_closed: bool = False,
     ) -> dict[str, Any]:
         """Build the 3-waypoint anti-scrape trajectory from current measured joint state."""
         cfg = self.cfg
         rest_5 = np.asarray(cfg.rest_q_deg, dtype=np.float64)
-        rest_6 = np.r_[rest_5, float(cfg.rest_grip_pct)]
+        final_grip = float(grip_cur_pct) if keep_gripper_closed else float(cfg.rest_grip_pct)
+        rest_6 = np.r_[rest_5, final_grip]
         cur_6 = np.r_[np.asarray(q_cur_deg, dtype=np.float64)[:5], float(grip_cur_pct)]
         self._q_cmd_6 = cur_6.copy()
         self._stages = []
@@ -109,7 +118,7 @@ class System0RetractPlanner:
         keep_open = False
 
         # Waypoint 0 (Optional): SIM holding paddle -> lower neatly to desk cradle & open jaws
-        if is_sim_holding_paddle:
+        if is_sim_holding_paddle and (not keep_gripper_closed):
             cradle_5 = np.asarray(SIM_CRADLE_PLACE_Q_DEG, dtype=np.float64)
             self._stages.append(("s0_place_paddle", np.r_[cradle_5, float(cur_6[5])], 0, False))
             self._stages.append(
@@ -121,14 +130,14 @@ class System0RetractPlanner:
             pan_frozen = float(cradle_5[0])
         else:
             pan_frozen = float(cur_6[0])
-            if open_gripper_first and float(cur_6[5]) < float(cfg.release_open_grip_pct) - 5.0:
+            if (not keep_gripper_closed) and open_gripper_first and float(cur_6[5]) < float(cfg.release_open_grip_pct) - 5.0:
                 self._stages.append(
                     ("s0_open_gripper", np.r_[cur_6[:5], float(cfg.release_open_grip_pct)], cfg.release_hold_ticks, False)
                 )
                 keep_open = True
 
         if away:
-            lift_grip = float(cfg.release_open_grip_pct) if keep_open else float(cfg.rest_grip_pct)
+            lift_grip = float(grip_cur_pct) if keep_gripper_closed else (float(cfg.release_open_grip_pct) if keep_open else float(cfg.rest_grip_pct))
             if is_forward:
                 wp1 = np.array(
                     [pan_frozen, cfg.clearance_lift_deg, cfg.clearance_elbow_deg, tucked_wrist, rest_5[4], lift_grip],
@@ -299,6 +308,227 @@ class System0RetractPlanner:
         n = max(1, len(self._stages))
         prog = 0.0 if not self.active else min(0.99, (self._stage_idx + 0.5) / n)
         phase = self._stages[self._stage_idx][0] if (self.active and self._stage_idx < len(self._stages)) else ""
+        return {
+            "active": self.active,
+            "phase": phase,
+            "progress": round(prog, 2),
+            "msg": self._last_msg,
+            "phases_executed": list(self._phases_executed),
+            "max_step_deg": round(self._max_step_seen, 3),
+        }
+
+
+@dataclass(frozen=True)
+class LiftToReadyConfig:
+    ready_q_deg: tuple[float, float, float, float, float] = CALIBRATED_READY_Q_DEG
+    clearance_lift_deg: float = -48.0
+    clearance_elbow_deg: float = 30.0
+    tucked_wrist_flex_deg: float = 35.0
+    max_step_deg_per_tick: float = 0.8  # 24 deg/s @ 30 Hz (gentle anti-scrape lift)
+    goal_tol_deg: float = 0.25  # Step smoothly within <= 0.25 deg before settling (zero final jump!)
+    settle_tol_deg: float = 5.0
+    lock_hold_ticks: int = 5
+    settle_max_ticks: int = 25
+
+
+@dataclass
+class LiftTickResult:
+    q_target_deg: np.ndarray
+    grip_target_pct: float
+    done: bool = False
+    reached_ready: bool = False
+    aborted: bool = False
+    phase: str = ""
+    progress: float = 0.0
+    reason: str = ""
+
+
+class System0LiftToReadyPlanner:
+    """Inverse 4-stage anti-scrape Lock & Lift to Ready planner (30 Hz non-blocking, E-Stop preemptible).
+
+    Stages:
+      1. `l0_lock_hold`: Hold exact measured encoder angle for 5 ticks (0 deg jump after torque-on).
+      2. `l1_tuck_and_lift`: Freeze shoulder_pan & gripper, tuck wrist_flex UP and lift shoulder/elbow clear of desk.
+      3. `l2_move_ready`: Proportional synchronized interpolation (<= 24 deg/s) to calibrated `q_ready_v2`.
+      4. `l3_settle`: Closed-loop convergence check (<= 5 deg) before entering RL Mode.
+    """
+
+    def __init__(self, cfg: LiftToReadyConfig | None = None) -> None:
+        self.cfg = cfg or LiftToReadyConfig()
+        self.active: bool = False
+        self._stages: list[tuple[str, np.ndarray, int, bool]] = []
+        self._stage_idx: int = 0
+        self._q_cmd_6: np.ndarray = np.zeros(6, dtype=np.float64)
+        self._hold_rem: int = 0
+        self._settle_ticks: int = 0
+        self._in_settle: bool = False
+        self._max_step_seen: float = 0.0
+        self._phases_executed: list[str] = []
+        self._last_msg: str = ""
+
+    def start(
+        self,
+        q_cur_deg: np.ndarray,
+        grip_cur_pct: float,
+        *,
+        ready_q_deg: np.ndarray | tuple[float, ...] | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.cfg
+        target_5 = np.asarray(ready_q_deg if ready_q_deg is not None else cfg.ready_q_deg, dtype=np.float64)[:5]
+        cur_5 = np.asarray(q_cur_deg, dtype=np.float64)[:5]
+        grip_frozen = float(grip_cur_pct)
+        cur_6 = np.r_[cur_5, grip_frozen]
+        ready_6 = np.r_[target_5, grip_frozen]
+
+        self._q_cmd_6 = cur_6.copy()
+        self._stages = []
+        self._stage_idx = 0
+        self._hold_rem = 0
+        self._settle_ticks = 0
+        self._in_settle = False
+        self._max_step_seen = 0.0
+        self._phases_executed = []
+
+        # Stage 0: Zero-jump hold at exact measured pose
+        self._stages.append(("l0_lock_hold", cur_6.copy(), cfg.lock_hold_ticks, False))
+
+        # Stage 1: Anti-scrape clearance tuck+lift if arm is folded low near desk or far from ready
+        dist_to_ready = float(np.max(np.abs(cur_5 - target_5)))
+        if dist_to_ready > 18.0:
+            tuck_wrist = min(float(cur_5[3]), float(cfg.tucked_wrist_flex_deg))
+            lift_sh = max(float(cur_5[1]), float(cfg.clearance_lift_deg)) if float(cur_5[1]) < -55.0 else float(cur_5[1])
+            lift_el = min(float(cur_5[2]), float(cfg.clearance_elbow_deg)) if float(cur_5[2]) > 40.0 else float(cur_5[2])
+            wp_lift = np.array(
+                [float(cur_5[0]), lift_sh, lift_el, tuck_wrist, float(cur_5[4]), grip_frozen],
+                dtype=np.float64,
+            )
+            if float(np.max(np.abs(wp_lift[:5] - cur_5))) > cfg.goal_tol_deg:
+                self._stages.append(("l1_tuck_and_lift", wp_lift, 0, False))
+
+        # Stage 2 + 3: Move smoothly to calibrated Ready pose & settle
+        self._stages.append(("l2_move_ready", ready_6, 0, True))
+        self.active = True
+        self._last_msg = "已零跳变上电锁稳，正在防刮桌平滑抬升至 Ready 位姿..."
+        return self.status_dict()
+
+    def cancel(self, reason: str = "已中止抬升并原地定住") -> None:
+        self.active = False
+        self._stages = []
+        self._last_msg = reason
+
+    def step(self, q_meas_deg: np.ndarray, grip_meas_pct: float) -> LiftTickResult:
+        if not self.active or self._stage_idx >= len(self._stages):
+            self.active = False
+            return LiftTickResult(
+                q_target_deg=np.asarray(q_meas_deg, dtype=np.float64)[:5].copy(),
+                grip_target_pct=float(grip_meas_pct),
+                done=True,
+                reached_ready=True,
+                phase="done",
+                progress=1.0,
+                reason="reached_ready",
+            )
+
+        cfg = self.cfg
+        phase, goal_6, hold_ticks, is_settle_barrier = self._stages[self._stage_idx]
+        if not self._phases_executed or self._phases_executed[-1] != phase:
+            self._phases_executed.append(phase)
+
+        n_stages = max(1, len(self._stages))
+        prog = min(0.99, (self._stage_idx + 0.5) / n_stages)
+
+        if self._in_settle:
+            self._settle_ticks += 1
+            err = float(np.max(np.abs(np.asarray(q_meas_deg, dtype=np.float64)[:5] - goal_6[:5])))
+            if err <= cfg.settle_tol_deg or self._settle_ticks >= cfg.settle_max_ticks:
+                self._in_settle = False
+                self._stage_idx += 1
+                if self._stage_idx >= len(self._stages):
+                    self.active = False
+                    self._last_msg = "已平滑抬升并锁定至水平 Ready 位姿！"
+                    return LiftTickResult(
+                        q_target_deg=goal_6[:5].copy(),
+                        grip_target_pct=float(goal_6[5]),
+                        done=True,
+                        reached_ready=True,
+                        phase="done",
+                        progress=1.0,
+                        reason="reached_ready",
+                    )
+            return LiftTickResult(
+                q_target_deg=goal_6[:5].copy(),
+                grip_target_pct=float(goal_6[5]),
+                done=False,
+                phase="l3_settle",
+                progress=0.95,
+                reason="settling_ready",
+            )
+
+        if self._hold_rem > 0:
+            self._hold_rem -= 1
+            if self._hold_rem == 0:
+                if is_settle_barrier:
+                    self._in_settle = True
+                    self._settle_ticks = 0
+                else:
+                    self._stage_idx += 1
+            done_all = self._stage_idx >= len(self._stages)
+            if done_all:
+                self.active = False
+                self._last_msg = "已平滑抬升并锁定至水平 Ready 位姿！"
+            return LiftTickResult(
+                q_target_deg=self._q_cmd_6[:5].copy(),
+                grip_target_pct=float(self._q_cmd_6[5]),
+                done=done_all,
+                reached_ready=done_all,
+                phase=phase,
+                progress=1.0 if done_all else prog,
+                reason="reached_ready" if done_all else phase,
+            )
+
+        nxt_6, step_mag = _prop_step(self._q_cmd_6, goal_6, cfg.max_step_deg_per_tick)
+        self._max_step_seen = max(self._max_step_seen, step_mag)
+        self._q_cmd_6 = nxt_6
+
+        phase_labels = {
+            "l0_lock_hold": "步骤 1/3：原地零跳变上电锁稳...",
+            "l1_tuck_and_lift": "步骤 2/3：收腕上抬脱离桌面防刮擦...",
+            "l2_move_ready": "步骤 3/3：平滑抬升至标准水平 Ready 位姿...",
+        }
+        self._last_msg = phase_labels.get(phase, f"正在抬升至 Ready ({phase})...")
+
+        arrived = float(np.max(np.abs(self._q_cmd_6[:5] - goal_6[:5]))) <= cfg.goal_tol_deg
+        if arrived:
+            if hold_ticks > 0:
+                self._hold_rem = hold_ticks
+            elif is_settle_barrier:
+                self._in_settle = True
+                self._settle_ticks = 0
+            else:
+                self._stage_idx += 1
+
+        done_all = self._stage_idx >= len(self._stages)
+        if done_all:
+            self.active = False
+            self._last_msg = "已平滑抬升并锁定至水平 Ready 位姿！"
+
+        return LiftTickResult(
+            q_target_deg=self._q_cmd_6[:5].copy(),
+            grip_target_pct=float(self._q_cmd_6[5]),
+            done=done_all,
+            reached_ready=done_all,
+            phase=phase,
+            progress=1.0 if done_all else prog,
+            reason="reached_ready" if done_all else phase,
+        )
+
+    def status_dict(self) -> dict[str, Any]:
+        n = max(1, len(self._stages))
+        prog = 0.0 if not self.active else min(0.99, (self._stage_idx + 0.5) / n)
+        phase = self._stages[self._stage_idx][0] if (self.active and self._stage_idx < len(self._stages)) else ""
+        if self._in_settle:
+            phase = "l3_settle"
+            prog = 0.95
         return {
             "active": self.active,
             "phase": phase,

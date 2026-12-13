@@ -19,6 +19,7 @@ def empty_vision_diag(reason: str = "等待腕部摄像头画面...") -> dict[st
         "red_mask_pct": 0.0,
         "blade_area_px": 0.0,
         "blade_top_clipped": False,
+        "blade_top_margin_px": None,
         "blade_visible_consec": 0,
         "ball_radius_px": 0.0,
         "ball_score": 0.0,
@@ -64,9 +65,11 @@ def compute_wrist_vision_diag(
     overexposed_pct = round(float(np.mean((v_ch >= 248) & (s_ch <= 20))) * 100.0, 2)
     underexposed_pct = round(float(np.mean(v_ch <= 40)) * 100.0, 2)
 
-    # Check glare concentration inside detected red-rubber ellipse
+    # Check glare concentration & top FOV margin inside detected red-rubber ellipse
     blade_glare_pct = 0.0
+    blade_top_margin_px: float | None = None
     if det.blade_found:
+        blade_top_margin_px = round(max(0.0, float(det.blade_center_px[1]) - float(det.blade_axes_px[1])), 1)
         sx = dw / max(1.0, float(w))
         sy = dh / max(1.0, float(h))
         cx = int(round(det.blade_center_px[0] * sx))
@@ -121,7 +124,12 @@ def compute_wrist_vision_diag(
             f"未锁定红胶皮（红像素占比 {red_mask_pct:.1f}% · 均亮 {mean_v:.0f}），请确认已持拍且红胶皮进入腕摄视野上方。"
         )
     else:
-        clip_note = "（拍尖轻微裁切，仍在自适应补偿范围内）" if det.blade_top_clipped else ""
+        if blade_top_margin_px is not None and blade_top_margin_px < 28.0:
+            clip_note = f"（注意：拍尖距画面顶边仅 {blade_top_margin_px:.0f}px < 28px，Sim2Real 建议略抬腕或微调支架留足顶部余量）"
+        elif det.blade_top_clipped:
+            clip_note = "（拍尖轻微裁切，仍在自适应补偿范围内）"
+        else:
+            clip_note = ""
         exposure_status = "ok"
         exposure_hint = (
             f"光照与红胶皮对比度良好（红胶皮占比 {red_mask_pct:.1f}% · 均亮 {mean_v:.0f} · 过曝 {overexposed_pct:.1f}%）{clip_note}"
@@ -132,6 +140,7 @@ def compute_wrist_vision_diag(
         "red_mask_pct": red_mask_pct,
         "blade_area_px": round(float(det.blade_area_px), 0),
         "blade_top_clipped": bool(det.blade_top_clipped),
+        "blade_top_margin_px": blade_top_margin_px,
         "blade_visible_consec": int(blade_visible_consec),
         "ball_radius_px": round(float(det.ball_radius_px), 1),
         "ball_score": round(float(det.ball_score), 3),

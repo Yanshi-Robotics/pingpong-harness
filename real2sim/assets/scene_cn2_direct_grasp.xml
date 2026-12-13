@@ -29,8 +29,29 @@
     </default>
   </default>
   <worldbody>
-    <light pos="0.25 0.0 1.1" dir="0 0 -1" diffuse="0.85 0.85 0.85" />
+    <light name="key_light" pos="0.25 0.0 1.1" dir="0 0 -1" diffuse="0.85 0.85 0.85" />
+    <light name="fill_light" pos="-0.50 0.55 1.1" dir="0.35 -0.40 -0.85" diffuse="0.0 0.0 0.0" specular="0 0 0" />
+    <light name="glare_light" pos="0.48 0.30 0.56" dir="-0.22 -0.38 -0.90" diffuse="0.0 0.0 0.0" specular="0 0 0" />
     <geom name="desk" type="plane" size="1.5 1.5 0.01" material="desk_mat" condim="3" />
+    <geom name="work_pad" type="box" pos="0 0 -5" size="0.31 0.22 0.001" material="pad_mat" contype="0" conaffinity="0" group="2" />
+    <geom name="work_pad_border" type="box" pos="0 0 -5" size="0.315 0.225 0.0005" rgba="0.34 0.40 0.48 0" contype="0" conaffinity="0" group="2" />
+    <!-- 16 Zero-Collision Dynamic Visual Background Prop Slots (automatically stripped when light_model=True) -->
+    <geom name="bg_desk_right_wood" type="box" pos="0 0 -5" size="0.30 0.16 0.001" rgba="0.75 0.60 0.42 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_basket_1" type="box" pos="0 0 -5" size="0.07 0.09 0.07" rgba="0.97 0.97 0.96 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_basket_2" type="box" pos="0 0 -5" size="0.07 0.09 0.07" rgba="0.98 0.98 0.97 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_basket_3" type="box" pos="0 0 -5" size="0.07 0.09 0.07" rgba="0.98 0.98 0.97 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_snack_1" type="box" pos="0 0 -5" size="0.05 0.06 0.03" rgba="0.92 0.52 0.20 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_snack_2" type="box" pos="0 0 -5" size="0.05 0.06 0.025" rgba="0.92 0.85 0.72 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_stray_white_ball" type="sphere" pos="0 0 -5" size="0.020" rgba="0.98 0.98 0.97 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_stray_yellow_ball" type="sphere" pos="0 0 -5" size="0.036" rgba="0.95 0.86 0.16 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_pegboard_left" type="box" pos="0 0 -5" size="0.36 0.012 0.20" rgba="0.11 0.11 0.13 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_red_box_left" type="box" pos="0 0 -5" size="0.065 0.048 0.042" rgba="0.68 0.14 0.24 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_tripod_post" type="cylinder" pos="0 0 -5" size="0.014 0.15" rgba="0.12 0.12 0.14 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_clutter_box_a" type="box" pos="0 0 -5" size="0.065 0.055 0.045" rgba="0.86 0.88 0.90 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_clutter_box_b" type="box" pos="0 0 -5" size="0.055 0.040 0.030" rgba="0.24 0.48 0.78 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_clutter_cyl_a" type="cylinder" pos="0 0 -5" size="0.040 0.055" rgba="0.92 0.88 0.80 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_clutter_panel_far" type="box" pos="0 0 -5" size="0.015 0.65 0.26" rgba="0.92 0.92 0.94 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_hand_capsule" type="capsule" pos="0 0 -5" size="0.028 0.085" rgba="0.84 0.64 0.50 0" contype="0" conaffinity="0" group="2" />
     <camera name="top" pos="0.26 0.0 0.72" mode="fixed" fovy="56" xyaxes="0 1 0 -1 0 0" />
     <body name="base" pos="0 0 0" quat="1 0 0 0" childclass="so101_new_calib">
       <inertial pos="0.0137179 -5.19711e-05 0.0334843" mass="0.147" fullinertia="0.000114686 0.000136117 0.000130364 -4.59787e-07 4.97151e-06 9.75275e-08" />
@@ -154,8 +175,11 @@
     <material name="cn2_wood_mat" rgba="0.86 0.72 0.48 1.0" roughness="0.55" specular="0.15" />
     <material name="cn2_rubber_mat" rgba="0.88 0.12 0.10 1.0" roughness="0.45" specular="0.25" />
     <material name="cn2_handle_mat" rgba="0.72 0.56 0.42 1.0" roughness="0.65" specular="0.10" />
-    <texture name="desk_grid" type="2d" builtin="checker" rgb1="0.14 0.30 0.26" rgb2="0.17 0.34 0.29" width="256" height="256" />
+    <texture name="skybox" type="skybox" builtin="gradient" rgb1="0.20 0.24 0.30" rgb2="0.12 0.15 0.20" width="256" height="256" />
+    <texture name="desk_grid" type="2d" builtin="checker" rgb1="0.14 0.30 0.26" rgb2="0.17 0.34 0.29" width="512" height="512" />
+    <texture name="bg_pad_tex" type="2d" builtin="flat" rgb1="0.16 0.32 0.26" width="512" height="512" />
     <material name="desk_mat" texture="desk_grid" texrepeat="20 20" reflectance="0.04" />
+    <material name="pad_mat" texture="bg_pad_tex" texrepeat="1 1" rgba="1.0 1.0 1.0 1.0" roughness="0.72" specular="0.18" />
   </asset>
   <actuator>
     <position class="sts3215" name="shoulder_pan" joint="shoulder_pan" forcerange="-1.348 1.348" ctrlrange="-1.983154 1.983154" kp="35.6483" kv="0.9241" />

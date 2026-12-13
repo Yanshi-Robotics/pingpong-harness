@@ -22,6 +22,7 @@ from vision_white_ball import detect_white_ball_on_blade, draw_detection_overlay
 from rl_v2.env_cn2 import BLADE_RADIUS_M, CN2DirectGraspEnv, FdVelV2
 from rl_v2.estimator_v2 import EstV2Runner, Poly2Mapper, extract_vis_feature, load_estimator_v2
 from rl_v2.ppo_v2 import controller_action_v2, load_controller_v2
+from rl_v2.vision_net_v3 import VisionNetV3Runner, load_vision_net_v3
 
 
 def eval_episodes(
@@ -39,10 +40,22 @@ def eval_episodes(
     drop_max_mm: float = 100.0,
     fixed_drop_height_m: float | None = None,
     fixed_bounce_solref: tuple[float, float] | None = None,
+    eval_edge_mode: bool = False,
+    bg_presets: list[str] | None = None,
+    vision_device: str = "cpu",
 ) -> dict:
     ctrl = load_controller_v2(controller_path)
     poly = Poly2Mapper.load(mapper_path) if (mode == "vision" and mapper_type == "poly2" and mapper_path) else None
     est_runner = EstV2Runner(load_estimator_v2(mapper_path)) if (mode == "vision" and mapper_type == "mlp" and mapper_path) else None
+    cnn_runner = None
+    if mode == "vision" and mapper_type == "cnn_v3" and mapper_path:
+        v3_model, v3_ck = load_vision_net_v3(mapper_path, device=vision_device)
+        cnn_runner = VisionNetV3Runner(
+            v3_model,
+            ball_thresh=float(v3_ck.get("ball_thresh", 0.65)),
+            blade_thresh=float(v3_ck.get("blade_thresh", 0.50)),
+            device=vision_device,
+        )
     fd = FdVelV2(blade_radius=BLADE_RADIUS_M)
 
     eff_dr = float(dr_scale) if domain_rand else 0.0
@@ -60,34 +73,46 @@ def eval_episodes(
         fixed_drop_height_m=fixed_drop_height_m,
         fixed_bounce_solref=fixed_bounce_solref,
         bounce_dr=(fixed_bounce_solref is None and drop_prob > 0.0),
+        eval_edge_mode=bool(eval_edge_mode),
+        eval_bg_preset=(bg_presets[0] if bg_presets else None),
         light_model=(mode == "state"),
         seed=seed_base,
     )
 
     records = []
     try:
+        ep_global = 0
         for lat in latencies:
             for i in range(episodes_per_lat):
                 ep_seed = seed_base + lat * 10_000 + i
+                if bg_presets:
+                    env.eval_bg_preset = bg_presets[ep_global % len(bg_presets)]
+                ep_global += 1
                 obs, _ = env.reset(seed=ep_seed)
                 env._action_delay = lat
                 env._delay_buf = [np.zeros(5, dtype=np.float64) for _ in range(lat)]
                 fd.reset()
                 if est_runner is not None:
                     est_runner.reset()
+                if cnn_runner is not None:
+                    cnn_runner.reset()
 
                 pos_errs_mm = []
                 det_ok = 0
                 for t in range(env.max_steps):
                     if mode == "vision":
-                        bgr = cv2.cvtColor(obs["image"], cv2.COLOR_RGB2BGR)
-                        det = detect_white_ball_on_blade(bgr)
-                        f5 = extract_vis_feature(det)
-                        if poly is not None:
-                            p_est, vis_ok = poly.predict_one(f5)
+                        if cnn_runner is not None:
+                            pred = cnn_runner.predict(obs["image"], is_bgr=False)
+                            p_est, vis_ok = pred.uv_norm, bool(pred.ball_found)
                         else:
-                            assert est_runner is not None
-                            p_est, vis_ok = est_runner.update(f5)
+                            bgr = cv2.cvtColor(obs["image"], cv2.COLOR_RGB2BGR)
+                            det = detect_white_ball_on_blade(bgr)
+                            f5 = extract_vis_feature(det)
+                            if poly is not None:
+                                p_est, vis_ok = poly.predict_one(f5)
+                            else:
+                                assert est_runner is not None
+                                p_est, vis_ok = est_runner.update(f5)
                         if vis_ok:
                             det_ok += 1
                             u_gt, w_gt, _, _ = env.ball_in_blade()
@@ -114,6 +139,9 @@ def eval_episodes(
                                 "vis_err_mm": round(float(np.mean(pos_errs_mm)), 2) if pos_errs_mm else 0.0,
                                 "settled_ratio_pct": round(float(info.get("settled_ratio", 0.0) * 100.0), 1),
                                 "peak_bounce_mm": round(float(info.get("peak_bounce_gap_m", 0.0) * 1000.0), 1),
+                                "settled_action_delta_rms": float(info.get("settled_action_delta_rms", 0.0)),
+                                "settled_action_norm_rms": float(info.get("settled_action_norm_rms", 0.0)),
+                                "settled_action_ticks": int(info.get("settled_action_ticks", 0)),
                             }
                         )
                         break
@@ -134,12 +162,16 @@ def eval_episodes(
             "mean_settled_ratio_pct": round(float(np.mean([r["settled_ratio_pct"] for r in sub])), 1),
         }
     overall_pass = sum(r["success"] for r in records)
+    ch_sub = [r["settled_action_delta_rms"] for r in records if r["settled_action_ticks"] > 5]
+    an_sub = [r["settled_action_norm_rms"] for r in records if r["settled_action_ticks"] > 5]
     return {
         "mode": mode,
         "mapper_type": mapper_type if mode == "vision" else "state",
         "domain_rand": domain_rand,
         "dr_scale": eff_dr,
         "drop_prob": drop_prob,
+        "eval_edge_mode": bool(eval_edge_mode),
+        "bg_presets": list(bg_presets) if bg_presets else None,
         "fixed_drop_height_m": fixed_drop_height_m,
         "fixed_bounce_solref": list(fixed_bounce_solref) if fixed_bounce_solref else None,
         "overall_passed": overall_pass,
@@ -151,6 +183,8 @@ def eval_episodes(
         "mean_vis_err_mm": round(float(np.mean([r["vis_err_mm"] for r in records])), 2),
         "mean_settled_ratio_pct": round(float(np.mean([r["settled_ratio_pct"] for r in records])), 1),
         "mean_peak_bounce_mm": round(float(np.mean([r["peak_bounce_mm"] for r in records])), 1),
+        "mean_settled_action_delta_rms": round(float(np.mean(ch_sub)), 4) if ch_sub else 0.0,
+        "mean_settled_action_norm_rms": round(float(np.mean(an_sub)), 4) if an_sub else 0.0,
         "by_latency": by_lat,
     }
 
@@ -163,11 +197,21 @@ def render_audit_sheet(
     out_mp4: Path | None = None,
     seed: int = 777_001,
     dr_scale: float = 0.5,
+    drop_prob: float = 0.0,
+    drop_max_mm: float = 100.0,
+    fixed_drop_height_m: float | None = None,
+    fixed_bounce_solref: tuple[float, float] | None = None,
+    eval_edge_mode: bool = False,
+    bg_preset: str | None = None,
 ) -> None:
     """Render side-by-side wrist + 3D third-person visual audit with non-occluding top HUD banners."""
     ctrl = load_controller_v2(controller_path)
     poly = Poly2Mapper.load(mapper_path) if mapper_type == "poly2" else None
     est_runner = EstV2Runner(load_estimator_v2(mapper_path)) if mapper_type == "mlp" else None
+    cnn_runner = None
+    if mapper_type == "cnn_v3":
+        v3_m, v3_ck = load_vision_net_v3(mapper_path, device="cpu")
+        cnn_runner = VisionNetV3Runner(v3_m, ball_thresh=float(v3_ck.get("ball_thresh", 0.65)), device="cpu")
     fd = FdVelV2(blade_radius=BLADE_RADIUS_M)
 
     env = CN2DirectGraspEnv(
@@ -179,6 +223,13 @@ def render_audit_sheet(
         max_latency=2,
         act_hist=ctrl.act_hist,
         ball_noise=0.0,
+        drop_prob=float(drop_prob),
+        drop_max_height_m=float(drop_max_mm) * 1e-3,
+        fixed_drop_height_m=fixed_drop_height_m,
+        fixed_bounce_solref=fixed_bounce_solref,
+        bounce_dr=(fixed_bounce_solref is None and drop_prob > 0.0),
+        eval_edge_mode=bool(eval_edge_mode),
+        eval_bg_preset=bg_preset,
         light_model=False,
         seed=seed,
     )
@@ -203,12 +254,18 @@ def render_audit_sheet(
         for t in range(env.max_steps):
             bgr = cv2.cvtColor(obs["image"], cv2.COLOR_RGB2BGR)
             det = detect_white_ball_on_blade(bgr)
-            f5 = extract_vis_feature(det)
-            if poly is not None:
-                p_est, vis_ok = poly.predict_one(f5)
+            if cnn_runner is not None:
+                pred = cnn_runner.predict(obs["image"], is_bgr=False)
+                p_est, vis_ok = pred.uv_norm, bool(pred.ball_found)
+                extra_tag = f"CNN p={pred.p_ball:.2f} ({pred.uv_norm[0]*75:+.0f},{pred.uv_norm[1]*75:+.0f})"
             else:
-                assert est_runner is not None
-                p_est, vis_ok = est_runner.update(f5)
+                f5 = extract_vis_feature(det)
+                if poly is not None:
+                    p_est, vis_ok = poly.predict_one(f5)
+                else:
+                    assert est_runner is not None
+                    p_est, vis_ok = est_runner.update(f5)
+                extra_tag = mapper_type.upper()
             b_obs = fd.update(p_est, visible=vis_ok)
             c_obs = env.controller_obs(ball_obs_override=b_obs)
             a = controller_action_v2(ctrl, c_obs)
@@ -220,7 +277,7 @@ def render_audit_sheet(
             left = draw_detection_overlay(
                 bgr,
                 det,
-                f"Clamped DR={dr_scale:.1f} t={t/30:.1f}s | dist={dist_mm:.1f}mm | tilt={env._grasp_tilt_deg:.1f}deg",
+                f"{extra_tag} t={t/30:.1f}s | dist={dist_mm:.1f}mm | bg={bg_preset or 'dr'}",
                 banner_above=True,
             )
             banner3p = np.full((26, 480, 3), (18, 22, 30), dtype=np.uint8)
@@ -261,10 +318,10 @@ def render_audit_sheet(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Evaluate PPO V2 on unseen seeds (state & full vision closed-loop).")
+    p = argparse.ArgumentParser(description="Evaluate PPO V2/V3 on unseen seeds (state & full vision closed-loop).")
     p.add_argument("--controller", type=Path, required=True)
     p.add_argument("--mode", choices=["state", "vision"], default="state")
-    p.add_argument("--mapper-type", choices=["poly2", "mlp"], default="poly2")
+    p.add_argument("--mapper-type", choices=["poly2", "mlp", "cnn_v3"], default="poly2")
     p.add_argument("--mapper-path", type=Path, default=None)
     p.add_argument("--latency", default="0,1,2,3")
     p.add_argument("--episodes", type=int, default=50, help="Episodes per latency row (50 x 4 = 200)")
@@ -274,10 +331,14 @@ def main() -> None:
     p.add_argument("--drop-max-mm", type=float, default=100.0, help="Max vertical drop height in eval (mm)")
     p.add_argument("--drop-height-mm", type=float, default=None, help="Optional fixed drop height in mm (e.g. 3 or 60)")
     p.add_argument("--bounce-solref", default="", help="Optional fixed 'tc,dr' solref (e.g. '0.010,0.16' for e~0.75)")
+    p.add_argument("--eval-edge-mode", action="store_true", help="360-deg perimeter edge-recovery benchmark (r=45-68 mm + outward roll)")
+    p.add_argument("--bg-presets", default="", help="Comma-separated SIM background presets (e.g. 'real_workbench,white_desk_glare,red_clutter_hard')")
+    p.add_argument("--vision-device", default="cpu", help="Device for cnn_v3 inference ('cpu' or 'cuda')")
     p.add_argument("--out-json", type=Path, default=None)
     p.add_argument("--render-audit-img", type=Path, default=None)
     p.add_argument("--render-audit-mp4", type=Path, default=None)
     p.add_argument("--audit-seed", type=int, default=777_001)
+    p.add_argument("--audit-edge", action="store_true", help="Force eval_edge_mode=True when rendering the audit sheet/mp4")
     a = p.parse_args()
 
     lats = [int(v) for v in a.latency.split(",")]
@@ -286,6 +347,7 @@ def main() -> None:
         parts = [float(x.strip()) for x in a.bounce_solref.split(",")]
         assert len(parts) == 2
         bounce_sr = (parts[0], parts[1])
+    bg_list = [x.strip() for x in a.bg_presets.split(",") if x.strip()] or None
     res = eval_episodes(
         a.controller,
         mode=a.mode,
@@ -299,6 +361,9 @@ def main() -> None:
         drop_max_mm=a.drop_max_mm,
         fixed_drop_height_m=None if a.drop_height_mm is None else a.drop_height_mm * 1e-3,
         fixed_bounce_solref=bounce_sr,
+        eval_edge_mode=bool(a.eval_edge_mode),
+        bg_presets=bg_list,
+        vision_device=a.vision_device,
     )
     print(json.dumps(res, indent=2))
     if a.out_json:
@@ -313,6 +378,12 @@ def main() -> None:
             a.render_audit_mp4,
             seed=a.audit_seed,
             dr_scale=0.0 if a.no_dr else a.dr_scale,
+            drop_prob=a.drop_prob,
+            drop_max_mm=a.drop_max_mm,
+            fixed_drop_height_m=None if a.drop_height_mm is None else a.drop_height_mm * 1e-3,
+            fixed_bounce_solref=bounce_sr,
+            eval_edge_mode=bool(a.eval_edge_mode or a.audit_edge),
+            bg_preset=(bg_list[0] if bg_list else None),
         )
 
 

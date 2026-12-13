@@ -43,6 +43,34 @@ ARM_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wris
 # Blade effective radius for normalization (CN-2 CS width = 148.4 mm -> R = 74.2 mm)
 BLADE_RADIUS_M = 0.074
 BALL_RADIUS_M = 0.020
+# Exact measured CN-2 CS red-rubber contour in blade_center frame (u_lateral_mm, w_depth_mm):
+# Upper half (w >= 0) is a ~72 mm circular arc; lower half (w in [-71.5, 0]) widens into rounded
+# near-handle shoulders reaching r = 85..91 mm! Shared by raycast, FSM bounds, and V3 edge training.
+_CN2_RUBBER_W_MM = np.array(
+    [-71.5, -65.0, -55.0, -45.0, -35.0, -25.0, -15.0, -5.0, 5.0, 15.0, 25.0, 35.0, 45.0, 55.0, 65.0, 71.5],
+    dtype=np.float64,
+)
+_CN2_RUBBER_HALF_U_MM = np.array(
+    [56.5, 63.5, 69.0, 72.0, 73.5, 74.1, 74.2, 73.8, 73.1, 71.5, 68.8, 64.8, 58.6, 50.2, 37.6, 0.0],
+    dtype=np.float64,
+)
+
+
+def cn2_blade_half_u_mm(w_mm: float, margin_mm: float = 0.0) -> float:
+    """Return CN-2 red-rubber half-width |u|_max (mm) at blade depth w_mm (clamped with optional margin)."""
+    w_lo = float(_CN2_RUBBER_W_MM[0]) - float(margin_mm)
+    w_hi = float(_CN2_RUBBER_W_MM[-1]) + float(margin_mm)
+    if w_mm < w_lo or w_mm > w_hi:
+        return -1.0
+    w_clamped = float(np.clip(w_mm, float(_CN2_RUBBER_W_MM[0]), float(_CN2_RUBBER_W_MM[-1])))
+    base_u = float(np.interp(w_clamped, _CN2_RUBBER_W_MM, _CN2_RUBBER_HALF_U_MM))
+    return base_u + float(margin_mm)
+
+
+def point_on_cn2_blade_mm(u_mm: float, w_mm: float, margin_mm: float = 0.0) -> bool:
+    """Return True iff blade-frame point (u_mm, w_mm) lies inside the true CN-2 red-rubber contour."""
+    half_u = cn2_blade_half_u_mm(float(w_mm), margin_mm=float(margin_mm))
+    return half_u >= 0.0 and abs(float(u_mm)) <= half_u
 # Physical jaw-clamp pivot in gripper frame (where SO-101 jaws grip the CN-2 CS mid-handle)
 CLAMP_PIVOT_M = np.array([0.0055, -0.005, -0.078], dtype=np.float64)
 GRIPPER_CLAMPED_RAD = 0.18  # ~10.3 deg: snug visual contact on 26 mm wooden handle
@@ -193,6 +221,14 @@ class CN2DirectGraspEnv(gym.Env):
         parallax_noise: bool = True,  # simulate measured monocular wrist-cam height parallax & occlusion
         fixed_drop_height_m: float | None = None,  # deterministic override for evaluation
         fixed_bounce_solref: tuple[float, float] | None = None,  # deterministic (tc, dr) override
+        v3_edge_sim2real: bool = False,  # opt-in V3: full-blade edge recovery + 5V anti-chatter + backlash/sag DR
+        v3_quiet_5v: bool = False,  # opt-in V3 quiet-5V shaping: stronger center damping + explicit elbow torque headroom penalty
+        grasp_pitch_range_deg: tuple[float, float] | None = None,  # opt-in V4 wide grasp pitch DR relative to nominal 24.17 deg
+        grasp_roll_range_deg: tuple[float, float] | None = None,  # opt-in V4 wide grasp roll DR
+        fixed_grasp_pitch_deg: float | None = None,  # deterministic relative grasp pitch offset (deg) for wide-grasp eval
+        mix_high_margin_ready: bool = False,  # opt-in V4: mix REAL_HIGH_MARGIN_READY_Q_DEG (21 deg margin) with nominal ready
+        eval_edge_mode: bool = False,  # deterministic perimeter edge-recovery evaluation spawns (r=45..68 mm + outward roll)
+        eval_bg_preset: str | None = None,  # optional named visual background preset when light_model=False
         light_model: bool | None = None,
         scene_xml: Path = SCENE_V2,
         config_json: Path = CN2_CONFIG,
@@ -223,9 +259,22 @@ class CN2DirectGraspEnv(gym.Env):
         self.parallax_noise = bool(parallax_noise)
         self.fixed_drop_height_m = None if fixed_drop_height_m is None else float(fixed_drop_height_m)
         self.fixed_bounce_solref = None if fixed_bounce_solref is None else (float(fixed_bounce_solref[0]), float(fixed_bounce_solref[1]))
+        self.v3_edge_sim2real = bool(v3_edge_sim2real)
+        self.v3_quiet_5v = bool(v3_quiet_5v)
+        self.grasp_pitch_range_deg = (
+            None if grasp_pitch_range_deg is None else (float(grasp_pitch_range_deg[0]), float(grasp_pitch_range_deg[1]))
+        )
+        self.grasp_roll_range_deg = (
+            None if grasp_roll_range_deg is None else (float(grasp_roll_range_deg[0]), float(grasp_roll_range_deg[1]))
+        )
+        self.fixed_grasp_pitch_deg = None if fixed_grasp_pitch_deg is None else float(fixed_grasp_pitch_deg)
+        self.mix_high_margin_ready = bool(mix_high_margin_ready)
+        self.eval_edge_mode = bool(eval_edge_mode)
+        self.eval_bg_preset = None if eval_bg_preset is None else str(eval_bg_preset)
         self.rng = np.random.default_rng(seed)
 
         self.nominal_home_q = load_nominal_ready_q_rad(config_json)
+        self._high_margin_home_q = np.deg2rad(np.array([0.0, -68.0, 38.0, 64.0, -78.0], dtype=np.float64))
         self.ep_home_q = self.nominal_home_q.copy()
 
         use_light = (obs_mode == "controller") if light_model is None else bool(light_model)
@@ -307,12 +356,20 @@ class CN2DirectGraspEnv(gym.Env):
         self._glare_blob: tuple[float, float, float, float] | None = None
         self._grasp_tilt_deg = 0.0
         self._torque_cap_nm = 1.348
+        self._base_torque_cap_nm = 1.348
+        self._deadband_rad = 0.0
+        self._q_cmd_applied = self.nominal_home_q.copy()
+        self._rail_sag_gain = 0.0
+        self._edge_occl_left = 0
         self._bn: dict = {}
         self.t = 0
         self._elbow_sat_steps = 0
         self._wrist_clip_steps = 0
         self._settled_last_90 = 0
         self._last_90_ticks = 0
+        self._settled_act_delta_sq = 0.0
+        self._settled_act_norm_sq = 0.0
+        self._settled_act_ticks = 0
         self._init_drop_height_m = 0.003
         self._peak_bounce_gap_m = 0.0
         self._first_contact_seen = False
@@ -396,9 +453,17 @@ class CN2DirectGraspEnv(gym.Env):
         dx = r.uniform(-0.0025, 0.0025) * s
         dy = r.uniform(-0.004, 0.004) * s
         dz = r.uniform(-0.015, 0.015) * s
-        pitch_d = r.uniform(-6.0, 6.0) * s
-        yaw_d = r.uniform(-6.0, 6.0) * s
-        roll_d = r.uniform(-5.0, 5.0) * s
+        if self.fixed_grasp_pitch_deg is not None:
+            pitch_d = float(self.fixed_grasp_pitch_deg)
+        elif self.grasp_pitch_range_deg is not None:
+            pitch_d = float(r.uniform(self.grasp_pitch_range_deg[0], self.grasp_pitch_range_deg[1]) * s)
+        else:
+            pitch_d = float(r.uniform(-6.0, 6.0) * s)
+        yaw_d = float(r.uniform(-6.0, 6.0) * s)
+        if self.grasp_roll_range_deg is not None:
+            roll_d = float(r.uniform(self.grasp_roll_range_deg[0], self.grasp_roll_range_deg[1]) * s)
+        else:
+            roll_d = float(r.uniform(-5.0, 5.0) * s)
         q_delta = _rot_xyz_quat(pitch_d, yaw_d, roll_d)
         R_delta = np.zeros(9, dtype=np.float64)
         mujoco.mju_quat2Mat(R_delta, q_delta)
@@ -406,6 +471,8 @@ class CN2DirectGraspEnv(gym.Env):
         m.body_pos[self.paddle_body] = CLAMP_PIVOT_M + R_delta @ (n["paddle_pos"] - CLAMP_PIVOT_M) + np.array([dx, dy, dz])
         m.body_quat[self.paddle_body] = _quat_mul(q_delta, n["paddle_quat"])
         self._grasp_tilt_deg = float(math.hypot(pitch_d, roll_d))
+        self._grasp_pitch_d_deg = float(pitch_d)
+        self._grasp_roll_d_deg = float(roll_d)
 
         # Paddle mass/inertia +-5%
         pm_scale = 1.0 + r.uniform(-0.05, 0.05) * s
@@ -426,6 +493,14 @@ class CN2DirectGraspEnv(gym.Env):
         m.actuator_forcerange[self.act_ids, 0] = -tau_cap
         m.actuator_forcerange[self.act_ids, 1] = tau_cap
         self._torque_cap_nm = tau_cap
+        self._base_torque_cap_nm = tau_cap
+        if self.v3_edge_sim2real:
+            # Real STS3215 gear backlash / static deadband DR (0..0.35 deg = 1-4 ticks) + bounded 5V rail sag DR (<=6%)
+            self._deadband_rad = math.radians(float(r.uniform(0.0, 0.35) * s))
+            self._rail_sag_gain = float(r.uniform(0.0, 0.06) * s)
+        else:
+            self._deadband_rad = 0.0
+            self._rail_sag_gain = 0.0
 
         # 3. Latency DR (interpolates smoothly with curriculum dr_scale)
         eff_min = int(round(self.min_latency * s))
@@ -485,9 +560,11 @@ class CN2DirectGraspEnv(gym.Env):
 
     def _randomize_desk_texture(self) -> None:
         m, r = self.m, self.rng
-        tid = 0
+        tid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_TEXTURE, "desk_grid")
+        if tid < 0:
+            tid = 0
         h, w = int(m.tex_height[tid]), int(m.tex_width[tid])
-        if h <= 0 or w <= 0:
+        if h <= 0 or w <= 0 or h == 6 * w:
             return
         c1 = np.array(colorsys.hsv_to_rgb(r.uniform(), r.uniform(0.05, 0.65), r.uniform(0.18, 0.80)))
         c2 = np.clip(c1 + r.uniform(-0.14, 0.14, 3), 0.05, 0.90)
@@ -496,9 +573,16 @@ class CN2DirectGraspEnv(gym.Env):
         mix = (((yy * n_cells // h) + (xx * n_cells // w)) % 2).astype(np.float32)[..., None]
         img = c1 * (1.0 - mix) + c2 * mix
         adr = int(m.tex_adr[tid])
-        m.tex_data[adr : adr + h * w * 3] = (np.clip(img, 0.0, 1.0) * 255).astype(np.uint8).reshape(-1)
+        nch = int(m.tex_nchannel[tid])
+        if nch == 3:
+            m.tex_data[adr : adr + h * w * 3] = (np.clip(img, 0.0, 1.0) * 255).astype(np.uint8).reshape(-1)
         if self._renderer is not None:
-            mujoco.mjr_uploadTexture(m, self._renderer._mjr_context, tid)
+            try:
+                if hasattr(self._renderer, "_gl_context") and self._renderer._gl_context is not None:
+                    self._renderer._gl_context.make_current()
+                mujoco.mjr_uploadTexture(m, self._renderer._mjr_context, tid)
+            except Exception:
+                pass
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
@@ -509,6 +593,16 @@ class CN2DirectGraspEnv(gym.Env):
         else:
             self._restore_nominal()
             self._action_delay = self.min_latency
+            self._base_torque_cap_nm = self._torque_cap_nm
+            self._deadband_rad = 0.0
+            self._rail_sag_gain = 0.0
+
+        if self.eval_bg_preset is not None and self.obs_mode == "image" and self.m.ntex > 0:
+            from rl_v2.visual_backgrounds import apply_background_preset
+
+            if self._renderer is None:
+                self._renderer = mujoco.Renderer(self.m, height=self.image_hw[0], width=self.image_hw[1])
+            apply_background_preset(self.m, self.eval_bg_preset, renderers=(self._renderer,), rng=self.rng)
 
         if self.fixed_bounce_solref is not None:
             solimp_b = np.array([0.95, 0.99, 0.0005, 0.5, 2.0], dtype=np.float64)
@@ -520,23 +614,87 @@ class CN2DirectGraspEnv(gym.Env):
         m, d, r = self.m, self.d, self.rng
         mujoco.mj_resetData(m, d)
 
-        # Sample slight Ready-Pose variation around nominal Q_READY_V2 (matches teleop-to-ready workflow!)
-        # Keep wrist_flex headroom >= 7 deg below +85 deg soft stop AND include realistic +-3 deg Prepare tilt.
-        if self.domain_rand and self.ready_pose_rand_deg > 0.0 and self.dr_scale > 0.0:
-            rp = math.radians(self.ready_pose_rand_deg * self.dr_scale)
-            d_sl = r.uniform(-rp, rp)
-            wf_hi_room = float((self.q_hi[3] - math.radians(7.0)) - self.nominal_home_q[3])
-            wf_lo_room = float((self.q_lo[3] + math.radians(10.0)) - self.nominal_home_q[3])
-            d_ef = r.uniform(-rp, rp)
+        # Sample Ready-Pose variation around nominal Q_READY_V2 (matches teleop-to-ready workflow!)
+        # When wide-grasp DR or mix_high_margin_ready is active, also level the episode home pose for the sampled grasp pitch!
+        base_home = self.nominal_home_q.copy()
+        if self.mix_high_margin_ready and self.domain_rand and self.dr_scale > 0.0 and float(r.uniform()) < 0.55:
+            base_home = self._high_margin_home_q.copy()
+        # Apply deterministic fixed_grasp_pitch_deg even when domain_rand=False (for clean wide-grasp eval)
+        if (not self.domain_rand) and self.fixed_grasp_pitch_deg is not None:
+            pitch_d = float(self.fixed_grasp_pitch_deg)
+            q_delta = _rot_xyz_quat(pitch_d, 0.0, 0.0)
+            R_delta = np.zeros(9, dtype=np.float64)
+            mujoco.mju_quat2Mat(R_delta, q_delta)
+            R_delta = R_delta.reshape(3, 3)
+            m.body_pos[self.paddle_body] = CLAMP_PIVOT_M + R_delta @ (self._nominal["paddle_pos"] - CLAMP_PIVOT_M)
+            m.body_quat[self.paddle_body] = _quat_mul(q_delta, self._nominal["paddle_quat"])
+            self._grasp_pitch_d_deg = pitch_d
+            self._grasp_roll_d_deg = 0.0
+            self._grasp_tilt_deg = abs(pitch_d)
+        elif not self.domain_rand:
+            self._grasp_pitch_d_deg = 0.0
+            self._grasp_roll_d_deg = 0.0
+
+        # Whenever wide-grasp DR, mix_high_margin_ready, or fixed_grasp_pitch_deg is active,
+        # level base_home in BOTH pitch AND roll (using 5-DoF load-sharing when wrist_flex nears +77 deg),
+        # matching the operator's Level Trim & Save workflow before adding residual +-2.5 deg Prepare tilt!
+        need_base_level = (
+            self.mix_high_margin_ready
+            or (self.grasp_pitch_range_deg is not None)
+            or (self.grasp_roll_range_deg is not None)
+            or (self.fixed_grasp_pitch_deg is not None)
+        )
+        if need_base_level:
+            wf_max_safe = self.q_hi[3] - math.radians(8.0)
+            wf_min_safe = self.q_lo[3] + math.radians(10.0)
+            for _ in range(3):
+                d.qpos[self.q_adr] = base_home
+                d.qpos[self.grip_qadr] = GRIPPER_CLAMPED_RAD
+                mujoco.mj_forward(m, d)
+                _, n_b, u_b, w_b = self.blade_frame()
+                cur_pitch_err = math.atan2(float(w_b[2]), float(n_b[2]))
+                cur_roll_err = math.atan2(float(u_b[2]), float(n_b[2]))
+                wf_try = base_home[3] + cur_pitch_err
+                if wf_min_safe <= wf_try <= wf_max_safe:
+                    base_home[3] = float(wf_try)
+                elif wf_try > wf_max_safe:
+                    overflow = wf_try - wf_max_safe
+                    base_home[3] = float(wf_max_safe)
+                    base_home[2] = float(np.clip(base_home[2] + overflow * 1.15, self.q_lo[2] + 0.12, self.q_hi[2] - 0.12))
+                    base_home[1] = float(np.clip(base_home[1] - overflow * 0.15, self.q_lo[1] + 0.12, self.q_hi[1] - 0.12))
+                else:
+                    underflow = wf_min_safe - wf_try
+                    base_home[3] = float(wf_min_safe)
+                    base_home[2] = float(np.clip(base_home[2] - underflow * 1.15, self.q_lo[2] + 0.12, self.q_hi[2] - 0.12))
+                    base_home[1] = float(np.clip(base_home[1] + underflow * 0.15, self.q_lo[1] + 0.12, self.q_hi[1] - 0.12))
+                # Wrist roll sign: +wrist_roll rotates +u_b downward (-Z), so +cur_roll_err levels +u_b[2]
+                base_home[4] = float(np.clip(base_home[4] + cur_roll_err, self.q_lo[4] + 0.12, self.q_hi[4] - 0.12))
+
+        if self.domain_rand and (self.ready_pose_rand_deg > 0.0 or self.v3_edge_sim2real) and self.dr_scale > 0.0:
+            s = self.dr_scale
+            if self.v3_edge_sim2real:
+                # Wider teleop ready-pose envelope matched to auto-leveled Prepare: pan +-18 deg, lift/elbow +-8 deg, tilt +-2.5 deg
+                rp_pan = math.radians(18.0 * s)
+                rp_arm = math.radians(min(max(self.ready_pose_rand_deg, 8.0), 10.0) * s)
+                tilt_rad = math.radians(2.5 * s)
+            else:
+                rp_pan = math.radians(self.ready_pose_rand_deg * s)
+                rp_arm = rp_pan
+                tilt_rad = 0.055 * s
+            d_sl = r.uniform(-rp_arm, rp_arm)
+            wf_hi_room = float((self.q_hi[3] - math.radians(7.0)) - base_home[3])
+            wf_lo_room = float((self.q_lo[3] + math.radians(10.0)) - base_home[3])
+            d_ef = r.uniform(-rp_arm, rp_arm)
             d_wf_raw = -(d_sl + d_ef)
             d_wf = float(np.clip(d_wf_raw, wf_lo_room, wf_hi_room))
             # Adjust d_ef so shoulder_lift + elbow_flex + wrist_flex stays near-level even when d_wf is clamped
             d_ef = -(d_sl + d_wf)
-            d_wf = float(np.clip(d_wf + r.uniform(-0.055, 0.055) * self.dr_scale, wf_lo_room, wf_hi_room))
-            q_ready = self.nominal_home_q + np.array([r.uniform(-rp, rp), d_sl, d_ef, d_wf, r.uniform(-0.06, 0.06) * self.dr_scale])
+            d_wf = float(np.clip(d_wf + r.uniform(-tilt_rad, tilt_rad), wf_lo_room, wf_hi_room))
+            d_wr = float(r.uniform(-tilt_rad, tilt_rad)) if self.v3_edge_sim2real else float(r.uniform(-0.06, 0.06) * s)
+            q_ready = base_home + np.array([r.uniform(-rp_pan, rp_pan), d_sl, d_ef, d_wf, d_wr])
             self.ep_home_q = np.clip(q_ready, self.q_lo + 0.08, self.q_hi - 0.08)
         else:
-            self.ep_home_q = self.nominal_home_q.copy()
+            self.ep_home_q = base_home.copy()
 
         q0 = np.clip(self.ep_home_q + r.uniform(-0.025, 0.025, 5), self.q_lo, self.q_hi)
         d.qpos[self.q_adr] = q0
@@ -549,31 +707,107 @@ class CN2DirectGraspEnv(gym.Env):
         kp_cur = np.maximum(m.actuator_gainprm[self.act_ids, 0], 1.0)
         q_sag_bias = np.clip(tau_bias / kp_cur, -0.18, 0.18)
         self._q_target = np.clip(q0 + q_sag_bias, self.q_lo, self.q_hi)
+        self._q_cmd_applied = self._q_target.copy()
         d.ctrl[self.act_ids] = self._q_target
         mujoco.mj_forward(m, d)
 
-        # Spawn white ball: mix of gentle put-down (2-8 mm) AND low-distance vertical drops (12-120 mm)
+        # Spawn white ball: V3 full-blade edge-recovery curriculum OR eval_edge_mode OR V2 gentle/drop spawns
         c, n, u, w = self.blade_frame()
-        ang = r.uniform(0.0, 2.0 * math.pi)
-        max_rad = max(self.ball_start_radius, 0.038 * self.dr_scale) if self.domain_rand else self.ball_start_radius
-        rad = max_rad * math.sqrt(r.uniform())
-        if self.fixed_drop_height_m is not None:
-            h_above_m = float(self.fixed_drop_height_m)
+        if self.eval_edge_mode:
+            # Deterministic 360-deg full-perimeter edge-recovery benchmark (r=45..68 mm + outward roll 0.03..0.12 m/s)
+            u_s_mm, w_s_mm = 55.0, 0.0
+            for _ in range(40):
+                w_cand = float(r.uniform(-65.0, 62.0))
+                hu = cn2_blade_half_u_mm(w_cand, margin_mm=-5.5)
+                if hu <= 4.0:
+                    continue
+                u_cand = float(r.uniform(-hu, hu))
+                rad_mm = math.hypot(u_cand, w_cand)
+                if 45.0 <= rad_mm <= 72.0:
+                    u_s_mm, w_s_mm = u_cand, w_cand
+                    break
+            u_off_m, w_off_m = u_s_mm * 1e-3, w_s_mm * 1e-3
+            h_above_m = float(self.fixed_drop_height_m) if self.fixed_drop_height_m is not None else float(r.uniform(0.002, 0.006))
             is_drop_ep = h_above_m >= 0.012
-        elif self.domain_rand and self.drop_max_height_m > 0.005 and r.uniform() < self.drop_prob:
-            h_hi = max(self.drop_min_height_m, self.drop_max_height_m * max(0.35, self.dr_scale))
-            h_above_m = float(r.uniform(self.drop_min_height_m, h_hi))
-            is_drop_ep = True
+            rad_n = max(1e-6, math.hypot(u_off_m, w_off_m))
+            out_u, out_w = u_off_m / rad_n, w_off_m / rad_n
+            tan_u, tan_w = -out_w, out_u
+            v_out = float(r.uniform(0.03, 0.12))
+            v_tan = float(r.uniform(-0.06, 0.06))
+            v_xy = np.array([v_out * out_u + v_tan * tan_u, v_out * out_w + v_tan * tan_w], dtype=np.float64)
+        elif self.v3_edge_sim2real and self.fixed_drop_height_m is None:
+            # Stratified V3 curriculum: 35% center (0-35 mm) + 40% edge/lower-shoulder (38-68 mm + outward roll) + 25% full-blade drops (12-100 mm)
+            z_u = float(r.uniform())
+            if z_u < 0.35:
+                ang = r.uniform(0.0, 2.0 * math.pi)
+                rad = 0.035 * math.sqrt(r.uniform())
+                u_off_m, w_off_m = rad * math.cos(ang), rad * math.sin(ang)
+                h_above_m = float(r.uniform(0.002, 0.006))
+                is_drop_ep = False
+                v_xy = r.uniform(-0.05, 0.05, 2)
+            elif z_u < 0.75:
+                # Edge & lower-shoulder danger zone (interpolates outward max radius smoothly with dr_scale)
+                r_lo_mm = 38.0
+                r_hi_mm = 56.0 + 14.0 * max(0.25, self.dr_scale)  # up to 70 mm including lower shoulders
+                u_s_mm, w_s_mm = 50.0, 0.0
+                for _ in range(40):
+                    w_cand = float(r.uniform(-66.0, 63.0))
+                    hu = cn2_blade_half_u_mm(w_cand, margin_mm=-5.0)
+                    if hu <= 4.0:
+                        continue
+                    u_cand = float(r.uniform(-hu, hu))
+                    rad_mm = math.hypot(u_cand, w_cand)
+                    if r_lo_mm <= rad_mm <= r_hi_mm:
+                        u_s_mm, w_s_mm = u_cand, w_cand
+                        break
+                u_off_m, w_off_m = u_s_mm * 1e-3, w_s_mm * 1e-3
+                h_above_m = float(r.uniform(0.002, 0.008))
+                is_drop_ep = False
+                rad_n = max(1e-6, math.hypot(u_off_m, w_off_m))
+                out_u, out_w = u_off_m / rad_n, w_off_m / rad_n
+                tan_u, tan_w = -out_w, out_u
+                v_out = float(r.uniform(0.02, 0.06 + 0.08 * self.dr_scale))
+                v_tan = float(r.uniform(-0.07, 0.07))
+                v_xy = np.array([v_out * out_u + v_tan * tan_u, v_out * out_w + v_tan * tan_w], dtype=np.float64)
+            else:
+                # Full-blade vertical drops (12..100 mm across r=0..62 mm)
+                u_s_mm, w_s_mm = 0.0, 0.0
+                for _ in range(30):
+                    w_cand = float(r.uniform(-60.0, 58.0))
+                    hu = cn2_blade_half_u_mm(w_cand, margin_mm=-7.0)
+                    if hu <= 4.0:
+                        continue
+                    u_cand = float(r.uniform(-hu, hu))
+                    if math.hypot(u_cand, w_cand) <= 62.0:
+                        u_s_mm, w_s_mm = u_cand, w_cand
+                        break
+                u_off_m, w_off_m = u_s_mm * 1e-3, w_s_mm * 1e-3
+                h_hi = max(self.drop_min_height_m, min(0.100, self.drop_max_height_m) * max(0.45, self.dr_scale))
+                h_above_m = float(r.uniform(self.drop_min_height_m, h_hi))
+                is_drop_ep = True
+                v_xy = r.uniform(-0.06, 0.06, 2)
         else:
-            h_above_m = float(r.uniform(0.002, 0.008)) if self.domain_rand else 0.003
-            is_drop_ep = False
+            ang = r.uniform(0.0, 2.0 * math.pi)
+            max_rad = max(self.ball_start_radius, 0.038 * self.dr_scale) if self.domain_rand else self.ball_start_radius
+            rad = max_rad * math.sqrt(r.uniform())
+            u_off_m, w_off_m = rad * math.cos(ang), rad * math.sin(ang)
+            if self.fixed_drop_height_m is not None:
+                h_above_m = float(self.fixed_drop_height_m)
+                is_drop_ep = h_above_m >= 0.012
+            elif self.domain_rand and self.drop_max_height_m > 0.005 and r.uniform() < self.drop_prob:
+                h_hi = max(self.drop_min_height_m, self.drop_max_height_m * max(0.35, self.dr_scale))
+                h_above_m = float(r.uniform(self.drop_min_height_m, h_hi))
+                is_drop_ep = True
+            else:
+                h_above_m = float(r.uniform(0.002, 0.008)) if self.domain_rand else 0.003
+                is_drop_ep = False
+            v_lim = 0.05 if is_drop_ep else self.ball_start_speed
+            v_xy = r.uniform(-v_lim, v_lim, 2)
         self._init_drop_height_m = h_above_m
 
-        ball_pos = c + n * (self.ball_radius + h_above_m) + u * (rad * math.cos(ang)) + w * (rad * math.sin(ang))
+        ball_pos = c + n * (self.ball_radius + h_above_m) + u * u_off_m + w * w_off_m
         d.qpos[self.ball_qadr : self.ball_qadr + 3] = ball_pos
         d.qpos[self.ball_qadr + 3 : self.ball_qadr + 7] = [1.0, 0.0, 0.0, 0.0]
-        v_lim = 0.05 if is_drop_ep else self.ball_start_speed
-        v_xy = r.uniform(-v_lim, v_lim, 2)
         d.qvel[self.ball_vadr : self.ball_vadr + 3] = u * v_xy[0] + w * v_xy[1]
         mujoco.mj_forward(m, d)
 
@@ -582,6 +816,10 @@ class CN2DirectGraspEnv(gym.Env):
         self._wrist_clip_steps = 0
         self._settled_last_90 = 0
         self._last_90_ticks = 0
+        self._settled_act_delta_sq = 0.0
+        self._settled_act_norm_sq = 0.0
+        self._settled_act_ticks = 0
+        self._edge_occl_left = 0
         self._peak_bounce_gap_m = 0.0
         self._first_contact_seen = h_above_m <= 0.006
         self._prev_action = np.zeros(5, dtype=np.float64)
@@ -623,18 +861,27 @@ class CN2DirectGraspEnv(gym.Env):
         return self._obs(), self._info()
 
     def _update_noisy_ball(self, allow_drop: bool = True, allow_height_occl: bool = True) -> None:
+        if allow_drop and self._edge_occl_left > 0:
+            self._edge_occl_left -= 1
+            self._ball_obs = self._fd.update(np.zeros(2), visible=False)
+            return
         if allow_drop and self.ball_drop_prob > 0.0 and self.rng.uniform() < self.ball_drop_prob * self.dr_scale:
             self._ball_obs = self._fd.update(np.zeros(2), visible=False)
             return
         u, w, h, _ = self.ball_in_blade()
+        # V3: simulate realistic 1-4 frame far-rim / top-clip brief occlusion bursts
+        if allow_drop and self.v3_edge_sim2real and w > 0.048 and self.rng.uniform() < 0.06 * self.dr_scale:
+            self._edge_occl_left = int(self.rng.integers(1, 4))
+            self._ball_obs = self._fd.update(np.zeros(2), visible=False)
+            return
         h_gap = max(0.0, h - self.ball_radius)
         b = self._bn
         if self.parallax_noise and self.drop_max_height_m > 0.005:
             if allow_height_occl and h_gap > b.get("h_occl", 0.028):
                 self._ball_obs = self._fd.update(np.zeros(2), visible=False)
                 return
-            w = float(np.clip(w + b.get("par_w", 1.75) * h_gap, -1.20 * self.blade_radius, 1.20 * self.blade_radius))
-            u = float(np.clip(u + b.get("par_u", 0.0) * h_gap, -1.20 * self.blade_radius, 1.20 * self.blade_radius))
+            w = float(np.clip(w + b.get("par_w", 1.75) * h_gap, -1.25 * self.blade_radius, 1.25 * self.blade_radius))
+            u = float(np.clip(u + b.get("par_u", 0.0) * h_gap, -1.25 * self.blade_radius, 1.25 * self.blade_radius))
         p = (
             np.array([u, w], dtype=np.float64) / self.blade_radius * b["gain"]
             + b["bias"]
@@ -651,13 +898,36 @@ class CN2DirectGraspEnv(gym.Env):
         self._q_target = np.clip(q_unclipped, self.q_lo, self.q_hi)
         if q_unclipped[3] >= self.q_hi[3] - 1e-3 or q_unclipped[3] <= self.q_lo[3] + 1e-3:
             self._wrist_clip_steps += 1
-        self.d.ctrl[self.act_ids] = self._q_target
+
+        # V3 STS3215 gear backlash / deadband DR (0..1.0 deg): small commands inside deadband hold previous target
+        if self._deadband_rad > 1e-6:
+            diff = self._q_target - self._q_cmd_applied
+            moved = np.abs(diff) >= self._deadband_rad
+            self._q_cmd_applied = np.where(moved, self._q_target - np.sign(diff) * (0.5 * self._deadband_rad), self._q_cmd_applied)
+            q_ctrl = self._q_cmd_applied
+        else:
+            q_ctrl = self._q_target
+
+        # V3 coupled 5V rail dynamic torque sag DR: simultaneous high multi-joint torque dips cap (floored at 0.88 Nm > gravity)
+        if self._rail_sag_gain > 1e-6:
+            total_load = float(np.sum(np.abs(self.d.actuator_force[self.act_ids])))
+            load_frac = min(1.0, total_load / max(1e-3, 3.0 * self._base_torque_cap_nm))
+            dyn_cap = max(0.88, self._base_torque_cap_nm * (1.0 - self._rail_sag_gain * load_frac))
+            self.m.actuator_forcerange[self.act_ids, 0] = -dyn_cap
+            self.m.actuator_forcerange[self.act_ids, 1] = dyn_cap
+            self._torque_cap_nm = dyn_cap
+
+        self.d.ctrl[self.act_ids] = q_ctrl
         self.d.ctrl[self.grip_act] = GRIPPER_CLAMPED_RAD
 
         sat_hit = False
+        peak_elbow_ratio = 0.0
         for _ in range(self.n_substeps):
             mujoco.mj_step(self.m, self.d)
-            if abs(float(self.d.actuator_force[self.act_ids[2]])) >= 0.98 * self._torque_cap_nm:
+            e_ratio = abs(float(self.d.actuator_force[self.act_ids[2]])) / max(1e-3, self._torque_cap_nm)
+            if e_ratio > peak_elbow_ratio:
+                peak_elbow_ratio = e_ratio
+            if e_ratio >= 0.98:
                 sat_hit = True
         if sat_hit:
             self._elbow_sat_steps += 1
@@ -677,25 +947,73 @@ class CN2DirectGraspEnv(gym.Env):
         mujoco.mj_objectVelocity(self.m, self.d, mujoco.mjtObj.mjOBJ_SITE, self.blade_site, site_v6, 0)
         rel_vel = self.d.qvel[self.ball_vadr : self.ball_vadr + 3] - site_v6[3:6]
         v_n = float(rel_vel @ n_ax)
-        v_horiz = float(math.hypot(float(rel_vel @ u_ax), float(rel_vel @ w_ax)))
+        v_u = float(rel_vel @ u_ax)
+        v_w = float(rel_vel @ w_ax)
+        v_horiz = float(math.hypot(v_u, v_w))
         is_settled_tick = (h_gap < 0.006) and (abs(v_n) < 0.08)
         if self.t > max(0, self.max_steps - 90):
             self._last_90_ticks += 1
             if is_settled_tick:
                 self._settled_last_90 += 1
 
-        # Dense anti-juggling reward (return-scale matched to V2 so warm-start critic stays rock-steady!):
-        # center ball, damp BOTH horizontal roll & vertical bounce energy, and settle quietly on rubber.
-        reward = (
-            (1.0 - min(dist / self.blade_radius, 1.0))
-            - 0.05 * v_horiz
-            - 0.16 * min(abs(v_n), 2.0)
-            - 0.01 * float(np.sum((a - self._prev_action) ** 2))
-        )
-        if self.t >= 10:
-            reward -= 0.30 * min(max(0.0, h_gap - 0.004) / 0.04, 1.5)
-        if is_settled_tick and dist < 0.035:
-            reward += 0.08
+        # Track steady-state 5V anti-chatter metrics (always recorded for fair V2 vs V3 head-to-head comparison!)
+        act_delta_sq = float(np.mean((a - self._prev_action) ** 2))
+        act_norm_sq = float(np.mean(a ** 2))
+        if dist < 0.025 and h_gap < 0.010:
+            self._settled_act_delta_sq += act_delta_sq
+            self._settled_act_norm_sq += act_norm_sq
+            self._settled_act_ticks += 1
+
+        # Dense anti-juggling reward (return-scale matched to V2 so warm-start critic stays rock-steady!)
+        if self.v3_edge_sim2real:
+            if self.v3_quiet_5v:
+                # Calibrated 5V Quiet + Elbow-Headroom specialist:
+                # Keeps edge-save agility when dist > 38 mm, strongly damps 15 Hz bang-bang chatter inside center
+                # (dist < 34 mm, h_gap < 10 mm), and penalizes elbow torque saturation (>= 80% 5V cap).
+                quiet_alpha = float(np.clip((0.036 - dist) / 0.016, 0.0, 1.0)) if (h_gap < 0.010 and abs(v_n) < 0.14) else 0.0
+                w_smooth = 0.015 + 0.050 * quiet_alpha  # 0.015 edge -> 0.065 calm center
+                w_quiet = 0.025 * quiet_alpha
+            else:
+                # Agile edge-recovery track: velocity-gated gentle center smoothing
+                dist_gate = float(np.clip((0.028 - dist) / 0.012, 0.0, 1.0))
+                vel_gate = float(np.clip((0.10 - v_horiz) / 0.05, 0.0, 1.0))
+                quiet_alpha = (dist_gate * vel_gate) if (h_gap < 0.008 and abs(v_n) < 0.10) else 0.0
+                w_smooth = 0.010 + 0.026 * quiet_alpha
+                w_quiet = 0.014 * quiet_alpha
+            reward = (
+                (1.0 - min(dist / (self.blade_radius * 1.12), 1.0))
+                - 0.05 * v_horiz
+                - 0.16 * min(abs(v_n), 2.0)
+                - w_smooth * float(np.sum((a - self._prev_action) ** 2))
+                - w_quiet * float(np.sum(a ** 2))
+            )
+            if self.v3_quiet_5v:
+                # Explicit 5V elbow torque headroom shaping (pushes elbow_sat_pct well below < 20% gate!)
+                if peak_elbow_ratio > 0.78:
+                    reward -= 0.20 * ((peak_elbow_ratio - 0.78) / 0.22) ** 2
+                if sat_hit:
+                    reward -= 0.12
+            # Inward radial-velocity recovery guidance whenever ball is in outer danger zone (dist > 38 mm)
+            if dist > 0.038:
+                v_radial = (u * v_u + w * v_w) / max(1e-6, dist)
+                reward += 0.22 * float(np.clip(-v_radial / 0.25, -1.0, 1.0))
+            if self.t >= 10:
+                reward -= 0.30 * min(max(0.0, h_gap - 0.004) / 0.04, 1.5)
+            if is_settled_tick and dist < 0.025 and float(np.linalg.norm(a - self._prev_action)) < (0.35 if self.v3_quiet_5v else 0.45):
+                reward += 0.12 if self.v3_quiet_5v else 0.10
+            elif is_settled_tick and dist < 0.035:
+                reward += 0.06
+        else:
+            reward = (
+                (1.0 - min(dist / self.blade_radius, 1.0))
+                - 0.05 * v_horiz
+                - 0.16 * min(abs(v_n), 2.0)
+                - 0.01 * float(np.sum((a - self._prev_action) ** 2))
+            )
+            if self.t >= 10:
+                reward -= 0.30 * min(max(0.0, h_gap - 0.004) / 0.04, 1.5)
+            if is_settled_tick and dist < 0.035:
+                reward += 0.08
         if self.home_penalty > 0.0:
             dq = np.abs(self.d.qpos[self.q_adr] - self.ep_home_q)
             excess = np.maximum(0.0, dq - self.home_deadzone_rad)
@@ -713,7 +1031,12 @@ class CN2DirectGraspEnv(gym.Env):
 
         # Strict physical termination vs external time truncation (allow initial vertical drop height <= 0.22 m)
         h_hi_limit = 0.22 if self.t < 20 else 0.145
-        fell = dist > (self.blade_radius - 0.35 * self.ball_radius) or h < -0.010 or h > h_hi_limit
+        if self.v3_edge_sim2real or self.eval_edge_mode:
+            # True CN-2 red-rubber polygon boundary (allows full-rim & lower-shoulder edge recovery!)
+            off_blade = not point_on_cn2_blade_mm(u * 1000.0, w * 1000.0, margin_mm=2.0)
+        else:
+            off_blade = dist > (self.blade_radius - 0.35 * self.ball_radius)
+        fell = off_blade or h < -0.010 or h > h_hi_limit
         bad = bool(self.d.warning[mujoco.mjtWarning.mjWARN_BADQACC].number)
         terminated = bool(fell or bad)
         if terminated:
@@ -728,6 +1051,8 @@ class CN2DirectGraspEnv(gym.Env):
             and (abs(v_n) < 0.14)
             and (settled_ratio >= 0.80)
         )
+        settled_act_delta_rms = math.sqrt(self._settled_act_delta_sq / max(1, self._settled_act_ticks))
+        settled_act_norm_rms = math.sqrt(self._settled_act_norm_sq / max(1, self._settled_act_ticks))
 
         return self._obs(), float(reward), terminated, truncated, self._info(
             dist=dist,
@@ -744,6 +1069,9 @@ class CN2DirectGraspEnv(gym.Env):
             torque_cap_nm=self._torque_cap_nm,
             elbow_sat_ratio=self._elbow_sat_steps / max(1, self.t),
             wrist_clip_ratio=self._wrist_clip_steps / max(1, self.t),
+            settled_action_delta_rms=round(settled_act_delta_rms, 4),
+            settled_action_norm_rms=round(settled_act_norm_rms, 4),
+            settled_action_ticks=int(self._settled_act_ticks),
         )
 
     def render_wrist_rgb(self) -> np.ndarray:

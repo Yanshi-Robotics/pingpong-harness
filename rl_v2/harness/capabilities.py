@@ -6,10 +6,11 @@ Both `/api/state` (UI rendering) and `POST /api/cmd` (HTTP 400 enforcement) cons
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+import math
 from typing import Any
 
-from rl_v2.harness.config import HarnessConfig
+from rl_v2.harness.config import ARM_JOINT_LIMITS_DEG, HarnessConfig
 from rl_v2.harness.state_machine import HarnessMode
 
 
@@ -38,12 +39,19 @@ class CapabilityInput:
     # 5 V Power & thermal
     min_voltage_v: float = 5.0
     max_temp_c: float = 30.0
-    # 3-Step Workflow & Safety Locks (Phase 3 / Phase 4)
+    # 3-Step Workflow & Safety Locks (Phase 3 / Phase 4 / v0.4.0)
     workflow_stage: str = "prepare"  # "select_mode" | "prepare" | "rl"
     estop_active: bool = False
     retract_active: bool = False
+    lift_active: bool = False
     prepare_started: bool = False
     rl_policy_enabled: bool = False
+    # v0.4.0 Prepare 3-Entry + Universal Power-On Gate + Dual RL Mode
+    prepare_method: str = "teleop"  # "manual" (unpowered) | "teleop" (default for legacy callers)
+    rl_task_mode: str = "balance"  # "balance" | "juggle"
+    juggle_policy_available: bool = False
+    juggle_tape_confirmed: bool = False
+    q_deg: tuple[float, ...] | None = None  # Measured 5-joint encoder angles for pre-power-on envelope check
 
 
 @dataclass
@@ -74,6 +82,14 @@ class CapabilityReport:
     can_run_rl: bool
     rl_blockers: list[str]
     rl_readiness_checks: list[ReadinessCheck]
+    # v0.4.0 Universal Pre-Power-On Gate & Dual-Mode Admissions
+    can_power_on: bool = True
+    power_on_blockers: list[str] = field(default_factory=list)
+    power_on_checks: list[ReadinessCheck] = field(default_factory=list)
+    can_lock_and_lift: bool = False
+    lock_and_lift_blockers: list[str] = field(default_factory=list)
+    can_start_juggle: bool = False
+    juggle_blockers: list[str] = field(default_factory=list)
 
     def to_state_dict(self) -> dict[str, Any]:
         return {
@@ -96,7 +112,128 @@ class CapabilityReport:
             "can_run_rl": self.can_run_rl,
             "rl_blockers": list(self.rl_blockers),
             "rl_readiness_checks": [asdict(c) for c in self.rl_readiness_checks],
+            "can_power_on": self.can_power_on,
+            "power_on_blockers": list(self.power_on_blockers),
+            "power_on_checks": [asdict(c) for c in self.power_on_checks],
+            "can_lock_and_lift": self.can_lock_and_lift,
+            "lock_and_lift_blockers": list(self.lock_and_lift_blockers),
+            "can_start_juggle": self.can_start_juggle,
+            "juggle_blockers": list(self.juggle_blockers),
         }
+
+
+def evaluate_power_on_gate(
+    inp: CapabilityInput,
+    cfg: HarnessConfig,
+    *,
+    purpose: str = "auto",  # "auto" | "manual_lift" | "teleop" | "generic"
+) -> tuple[bool, list[str], list[ReadinessCheck]]:
+    """Universal pre-power-on safety gate checked before ANY motor Torque_Enable=1 command.
+
+    Returns (can_power_on, blockers, checks). If ANY mandatory check fails, torque MUST stay OFF.
+    """
+    is_sim = str(inp.backend).lower() == "sim"
+    eff_purpose = purpose
+    if eff_purpose == "auto":
+        eff_purpose = "manual_lift" if str(inp.prepare_method).lower() == "manual" else "teleop"
+
+    checks: list[ReadinessCheck] = []
+    blockers: list[str] = []
+
+    # 1. Bus & 6/6 Servo Communication Health
+    bus_ok = (not inp.hw_fault) and (not inp.dry_run)
+    if inp.dry_run:
+        bus_detail = "只读体检 (Dry-Run) 禁止上电"
+        blockers.append("当前为只读体检模式 (Dry-Run)，严禁舵机上电")
+    elif inp.hw_fault:
+        bus_detail = f"总线异常: {inp.hw_fault_msg or '串口断连'}"
+        blockers.append(f"硬件通信异常（{inp.hw_fault_msg or '串口断连'}），禁止上电")
+    else:
+        bus_detail = "SIM 虚拟总线正常" if is_sim else "6/6 舵机在线 · 0 故障"
+    checks.append(ReadinessCheck("bus_health", "总线与舵机", bus_ok, bus_detail))
+
+    # 2. 5V Rail Voltage & Servo Temperature
+    min_v = float(inp.min_voltage_v)
+    max_t = float(inp.max_temp_c)
+    volt_ok = min_v > float(cfg.rl_min_voltage_v)
+    temp_ok = max_t < float(cfg.rl_max_temp_c)
+    pwr_ok = volt_ok and temp_ok
+    if not volt_ok:
+        blockers.append(f"5V 供电电压过低（{min_v:.2f} V ≤ {cfg.rl_min_voltage_v:.1f} V），无法上电")
+    if not temp_ok:
+        blockers.append(f"舵机温度过高（{max_t:.1f} °C ≥ {cfg.rl_max_temp_c:.0f} °C），无法上电")
+    checks.append(ReadinessCheck("power_thermal", "5V 电压/温控", pwr_ok, f"{min_v:.2f} V · {max_t:.1f} °C"))
+
+    # 3. Encoder & Joint Mechanical Envelope Check (allows desk REST wrist_flex up to +112 deg)
+    enc_ok = True
+    enc_detail = "编码器与限位正常"
+    if inp.q_deg is not None:
+        if len(inp.q_deg) < 5 or any(not math.isfinite(float(x)) for x in inp.q_deg[:5]):
+            enc_ok = False
+            enc_detail = "编码器读数异常 (NaN/缺失)"
+            blockers.append("舵机编码器读数异常（NaN/缺失），禁止上电")
+        else:
+            bad: list[str] = []
+            names = ("F1肩转", "F2肩抬", "F3肘屈", "F4腕俯", "F5腕转")
+            for idx in range(5):
+                lo, hi = ARM_JOINT_LIMITS_DEG[idx]
+                # Allow resting-on-desk posture tolerance (+28 deg on wrist_flex, +8 deg elsewhere)
+                tol_hi = 28.0 if idx == 3 else 8.0
+                tol_lo = 8.0
+                val = float(inp.q_deg[idx])
+                if val < lo - tol_lo or val > hi + tol_hi:
+                    bad.append(f"{names[idx]}={val:+.1f}°")
+            if bad:
+                enc_ok = False
+                enc_detail = "越界: " + ", ".join(bad)
+                blockers.append(f"关节角度超出安全上电包络（{', '.join(bad)}），请先手动复位")
+    checks.append(ReadinessCheck("encoder_bounds", "编码器/限位", enc_ok, enc_detail))
+
+    # 4. E-Stop / Active Motion Lock Check
+    state_ok = (not inp.estop_active) and (not inp.retract_active) and (not inp.lift_active)
+    if inp.estop_active:
+        st_detail = "急停锁存中"
+        blockers.append("紧急停止已激活，请先点击「恢复」")
+    elif inp.retract_active:
+        st_detail = "正在回 REST"
+        blockers.append("正在平滑回 REST 位姿中，暂不可上电操作")
+    elif inp.lift_active:
+        st_detail = "正在平滑抬升中"
+        blockers.append("正在执行 Lock & Lift 抬升中")
+    else:
+        st_detail = "状态就绪 · 无急停"
+    checks.append(ReadinessCheck("safety_state", "急停/锁存态", state_ok, st_detail))
+
+    # 5. Wrist Camera Alive
+    cam_ok = bool(inp.wrist_cam_ok)
+    if not cam_ok:
+        blockers.append("腕部摄像头未就绪或断流，无法确认安全视野")
+    checks.append(ReadinessCheck("wrist_cam", "腕部摄像头", cam_ok, "画面正常" if cam_ok else "断流/未就绪"))
+
+    # 6. Path-specific Pre-Power-On Prerequisite
+    if eff_purpose == "manual_lift":
+        # In REAL Manual mode, verify paddle is actually mounted in front of wrist cam (or SIM ready to auto-mount)
+        if is_sim:
+            mount_ok = True
+            mount_detail = "SIM 仿真就绪（点击后自动装拍并慢速抬平）"
+        else:
+            min_f = max(1, int(cfg.rl_min_blade_consec_frames))
+            mount_ok = bool(inp.wrist_cam_ok and int(inp.blade_visible_consec) >= min_f)
+            mount_detail = (
+                f"红胶皮已入镜 ({min(int(inp.blade_visible_consec), 99)}/{min_f} 帧)"
+                if mount_ok
+                else f"未检测到红胶皮 ({int(inp.blade_visible_consec)}/{min_f} 帧)"
+            )
+            if not mount_ok:
+                blockers.append("请先在未上电状态下将球拍装入夹爪并使红胶皮进入腕摄画面后再上电抬平")
+        checks.append(ReadinessCheck("manual_mount", "装拍入镜确认", mount_ok, mount_detail))
+    elif eff_purpose == "teleop":
+        ldr_ok = bool(inp.leader_connected)
+        checks.append(ReadinessCheck("leader_ready", "主臂遥操链路", ldr_ok, "主臂在线" if ldr_ok else "未接入主臂"))
+        if not ldr_ok:
+            blockers.append("未检测到主臂 (Leader Arm)，无法启动 Teleop 上电")
+
+    return len(blockers) == 0, blockers, checks
 
 
 def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> CapabilityReport:
@@ -119,7 +256,10 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
     temp_ok = max_t < float(cfg.rl_max_temp_c)
     pwr_ok = volt_ok and temp_ok
 
-    # ---- 0. Can-Prepare Gate (checked immediately upon entering Prepare Mode; zero 15-deg alignment wall!) ----
+    # ---- 0. Universal Pre-Power-On Gate & Can-Prepare Gate ----
+    is_manual_prep = str(inp.prepare_method).lower() == "manual"
+    can_power_on, power_on_blockers, power_on_checks = evaluate_power_on_gate(inp, cfg, purpose="auto")
+
     prepare_blockers: list[str] = []
     if inp.workflow_stage != "prepare":
         prepare_blockers.append("当前不在 Prepare Mode")
@@ -127,6 +267,8 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
         prepare_blockers.append("紧急停止已激活，请先点击「恢复」")
     if inp.retract_active:
         prepare_blockers.append("正在平滑回 REST 位姿中")
+    if inp.lift_active:
+        prepare_blockers.append("正在执行 Lock & Lift 抬升中")
     if inp.dry_run:
         prepare_blockers.append("当前为只读体检模式 (Dry-Run)，禁止驱动电机 Prepare")
     if inp.hw_fault:
@@ -137,16 +279,27 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
         prepare_blockers.append(f"5V 供电电压过低（{min_v:.2f} V ≤ {cfg.rl_min_voltage_v:.1f} V）")
     if not temp_ok:
         prepare_blockers.append(f"舵机温度过高（{max_t:.1f} °C ≥ {cfg.rl_max_temp_c:.0f} °C）")
-    if not inp.leader_connected:
-        prepare_blockers.append("未检测到主臂 (Leader Arm)，请接入主臂后重试")
+    if (not is_manual_prep) and (not inp.leader_connected):
+        prepare_blockers.append("未检测到主臂 (Leader Arm)，请接入主臂后重试（或切换 Manual 未上电装拍模式）")
     can_prepare = len(prepare_blockers) == 0
 
-    # ---- 1. TELEOP Gate (Start Teleop uses smooth soft-catchup; NO 15-deg refusal deadlock!) ----
+    # Manual -> Lock & Lift to Ready Gate (strictly gated by Universal Pre-Power-On Gate!)
+    can_lift_pwr, lift_pwr_blockers, _ = evaluate_power_on_gate(inp, cfg, purpose="manual_lift")
+    lock_and_lift_blockers: list[str] = []
+    if inp.workflow_stage != "prepare":
+        lock_and_lift_blockers.append("当前不在 Prepare Mode")
+    if not can_lift_pwr:
+        lock_and_lift_blockers.extend(lift_pwr_blockers)
+    can_lock_and_lift = len(lock_and_lift_blockers) == 0
+
+    # ---- 1. TELEOP Gate (strictly gated by Universal Pre-Power-On Gate when unpowered!) ----
     teleop_blockers: list[str] = []
     if inp.estop_active:
         teleop_blockers.append("紧急停止已激活，请先点击「恢复」解除急停")
     if inp.retract_active:
         teleop_blockers.append("正在平滑回 REST 位姿中，暂不可切换遥操")
+    if inp.lift_active:
+        teleop_blockers.append("正在执行 Lock & Lift 抬升中，暂不可切换遥操")
     if inp.workflow_stage == "rl":
         teleop_blockers.append("当前处于 RL 模式，姿态已锁定不可调整（如需重新定位请点「停止并结束」）")
     if inp.dry_run:
@@ -155,6 +308,10 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
         teleop_blockers.append(f"硬件通信异常（{inp.hw_fault_msg or '串口断连'}），禁止切入遥操")
     if inp.mode == HarnessMode.RL_ACTIVE:
         teleop_blockers.append("当前正在 RL 平衡运行中，请先停止 RL 再切换遥操")
+    if not volt_ok:
+        teleop_blockers.append(f"5V 供电电压过低（{min_v:.2f} V ≤ {cfg.rl_min_voltage_v:.1f} V），无法上电遥操")
+    if not temp_ok:
+        teleop_blockers.append(f"舵机温度过高（{max_t:.1f} °C ≥ {cfg.rl_max_temp_c:.0f} °C），无法上电遥操")
     if not inp.leader_connected:
         teleop_blockers.append("未检测到主臂 (Leader Arm)，请先接入主臂并点击重新检测")
     can_teleop = len(teleop_blockers) == 0
@@ -177,8 +334,14 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
         if not inp.sim_paddle_grasped:
             complete_prepare_blockers.append("尚未持拍：请先用主臂抓取桌面球拍")
     else:
-        if not (gripper_holding or inp.blade_visible):
-            complete_prepare_blockers.append("尚未检测到已持拍或红胶皮入镜")
+        if not gripper_holding:
+            complete_prepare_blockers.append(
+                f"尚未夹紧球拍：夹爪未锁紧且开度 {inp.grip_pct:.0f}% > {cfg.real_grip_hold_max_pct:.0f}%"
+            )
+        if float(inp.wrist_flex_deg) > float(cfg.rl_max_wrist_flex_deg):
+            complete_prepare_blockers.append(
+                f"腕俯角超限（wrist_flex {inp.wrist_flex_deg:.1f}° > {cfg.rl_max_wrist_flex_deg:.0f}°），请先抬平拍面"
+            )
     if not inp.wrist_cam_ok:
         complete_prepare_blockers.append("腕部摄像头断流")
     elif not inp.blade_visible:
@@ -189,21 +352,33 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
         complete_prepare_blockers.append(f"舵机温度过高（{max_t:.1f} °C）")
     can_complete_prepare = len(complete_prepare_blockers) == 0
 
-    # ---- 1c. RL Mode 2-Button Gates (Start RL Mode / Cancel RL Mode) ----
+    # ---- 1c. RL Mode 2-Button Gates & Dual-Task Juggling Admission ----
+    real_hold_ok = is_sim or (gripper_holding and float(inp.wrist_flex_deg) <= float(cfg.rl_max_wrist_flex_deg))
     rl_stage_healthy = (
         inp.workflow_stage == "rl"
         and (not inp.estop_active)
         and (not inp.retract_active)
+        and (not inp.lift_active)
         and (not inp.dry_run)
         and (not inp.hw_fault)
         and inp.wrist_cam_ok
         and pwr_ok
+        and real_hold_ok
     )
-    can_start_rl_mode = bool(rl_stage_healthy and (not inp.rl_policy_enabled))
+    juggle_blockers: list[str] = []
+    if not inp.juggle_policy_available:
+        juggle_blockers.append("颠球专用模型（controller_juggle_v1.pt）尚未加载")
+    if not inp.juggle_tape_confirmed:
+        juggle_blockers.append("请先勾选确认：已使用静电/防滑胶带加固球拍握柄")
+    can_start_juggle = bool(rl_stage_healthy and (not inp.rl_policy_enabled) and len(juggle_blockers) == 0)
+
+    is_juggle_task = str(inp.rl_task_mode).lower() == "juggle"
+    can_start_rl_mode = can_start_juggle if is_juggle_task else bool(rl_stage_healthy and (not inp.rl_policy_enabled))
     can_cancel_rl_mode = bool(
         inp.workflow_stage == "rl"
         and (not inp.estop_active)
         and (not inp.retract_active)
+        and (not inp.lift_active)
         and inp.rl_policy_enabled
     )
 
@@ -376,4 +551,11 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
         can_run_rl=can_run_rl,
         rl_blockers=rl_blockers,
         rl_readiness_checks=checks,
+        can_power_on=can_power_on,
+        power_on_blockers=power_on_blockers,
+        power_on_checks=power_on_checks,
+        can_lock_and_lift=can_lock_and_lift,
+        lock_and_lift_blockers=lock_and_lift_blockers,
+        can_start_juggle=can_start_juggle,
+        juggle_blockers=juggle_blockers,
     )

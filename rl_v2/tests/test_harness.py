@@ -235,7 +235,7 @@ def test_sim_backend_and_http_api_end_to_end():
                     break
                 time.sleep(0.1)
             assert st["mode"] == "HOLD"
-            assert b"SO-101 5V RL Ping-Pong Workbench" in _get("/")
+            assert b"pingpong-harness" in _get("/")
             assert b":root" in _get("/static/css/studio.css")
             assert b"bootstrap" in _get("/static/js/main.js")
             # Static path traversal must be strictly rejected
@@ -905,14 +905,20 @@ def test_real_backend_usb_hot_unplug_and_cam_stall_resilience():
             return
 
         def torque_disabled(self):
+            bus = self
+
             class _Ctx:
                 def __enter__(self_inner):
+                    bus.disable_torque()
                     return None
+
                 def __exit__(self_inner, *a):
+                    bus.enable_torque()
                     return False
+
             return _Ctx()
 
-        def write(self, reg: str, motor: str, val: int) -> None:
+        def write(self, reg: str, motor: str, val: float | int, *, normalize: bool = True, num_retry: int = 0) -> None:
             return
 
         def sync_write(self, reg: str, mapping: dict) -> None:
@@ -975,6 +981,10 @@ def test_real_backend_usb_hot_unplug_and_cam_stall_resilience():
         try:
             assert backend.ready_evt.wait(timeout=5.0)
             assert backend.startup_error is None
+            # v0.4.0: REAL connect stays strictly unpowered (Torque OFF) until explicit power-on passes gate!
+            assert backend.get_snapshot()["torque_enabled"] is False
+            res_hold = backend.enqueue_command("hold", {})
+            assert res_hold["ok"] is True
 
             # Wait until 5 consecutive red-rubber frames unlock can_run_rl
             deadline = time.time() + 3.0
@@ -1311,21 +1321,24 @@ def test_3d_raycast_ball_drag_and_vision_only_separation() -> None:
     try:
         world.reset_to_ready_grasped()
         world.render_3d_bgr()
-        c, n_ax, _, _ = world.blade_frame()
-        target_pt = c + n_ax * (world.ball_radius + 0.016)
-        px = world.project_world_to_pixel(target_pt)
+        c, _, _, _ = world.blade_frame()
+        # Landing-surface raycast: aiming directly at blade center `c` hits (u≈0, w≈0) with zero parallax!
+        px = world.project_world_to_pixel(c)
         assert px is not None
         nx = px[0] / float(world.ren_3d.width)
         ny = px[1] / float(world.ren_3d.height)
 
         hit = world.raycast_to_blade_plane(nx, ny, hover_height_mm=16.0)
         assert hit["hit"] is True and hit["on_blade"] is True
-        assert abs(hit["u_mm"]) < 4.0 and abs(hit["w_mm"]) < 4.0
+        assert abs(hit["u_mm"]) < 2.5 and abs(hit["w_mm"]) < 2.5
+        assert abs((float(hit["world_pos"][2]) - float(hit["land_pos"][2])) - (world.ball_radius + 0.016)) < 0.003
 
         # Spawn ball at projected center -> verify 3D pick ray hits ball & wrist vision detects it!
         world.spawn_ball_on_blade(u_mm=hit["u_mm"], w_mm=hit["w_mm"], height_mm=4.0, speed_mps=0.0)
         world.render_3d_bgr()
-        assert world.raycast_hit_ball(nx, ny) is True
+        px_b = world.project_world_to_pixel(world.d.qpos[world.ball_qadr : world.ball_qadr + 3])
+        assert px_b is not None
+        assert world.raycast_hit_ball(px_b[0] / float(world.ren_3d.width), px_b[1] / float(world.ren_3d.height)) is True
         det = detect_white_ball_on_blade(world.render_wrist_bgr())
         assert det.blade_found and det.ball_found
 
@@ -1396,13 +1409,13 @@ def test_true_rigid_body_3d_ball_drop_paddle_and_desk() -> None:
         world.render_3d_bgr()
         c, _, _, _ = world.blade_frame()
 
-        # 1. Release 60 mm above blade center -> must NOT teleport to 8 mm; falls & bounces passively!
-        pt_above = np.array([c[0], c[1], c[2] + world.ball_radius + 0.060], dtype=np.float64)
-        px = world.project_world_to_pixel(pt_above)
+        # 1. Aim directly at blade center `c` with 60 mm drop height -> hovers 60 mm above rubber, falls & bounces!
+        px = world.project_world_to_pixel(c)
         assert px is not None
         nx, ny = px[0] / float(world.ren_3d.width), px[1] / float(world.ren_3d.height)
         hit = world.raycast_to_blade_plane(nx, ny, hover_height_mm=60.0)
         assert hit["hit"] and hit["on_blade"]
+        assert abs(hit["u_mm"]) < 2.5 and abs(hit["w_mm"]) < 2.5
         world.set_ball_preview_3d(
             np.asarray(hit["world_pos"]),
             on_blade=True,
@@ -1447,7 +1460,8 @@ def test_true_rigid_body_3d_ball_drop_paddle_and_desk() -> None:
         assert on_b2 is False
         assert world.ball_is_in_scene() is True
         z_start = float(world.d.qpos[world.ball_qadr + 2])
-        assert z_start > 0.20
+        # Desk landing-surface raycast places ball cleanly at ball_radius + hover_height_mm above desk (no blade-height teleport!)
+        assert 0.055 < z_start < 0.085, f"Expected desk hover ~0.070 m, got {z_start:.3f} m"
         z_min = z_start
         for _ in range(30):
             world.d.ctrl[world.act_ids] = np.deg2rad(q_rdy)
@@ -1546,3 +1560,282 @@ def test_estop_resume_and_system0_return_to_rest_retract() -> None:
             assert mgr.get_snapshot()["connected"] is False
         finally:
             mgr.stop()
+
+
+def test_real_backend_p0_startup_ordering_retry_rollback_bite_and_version() -> None:
+    """End-to-end regression suite for all v0.3.0 REAL P0/P1 safety & versioning invariants."""
+    import importlib.util
+    import rl_v2
+    from rl_v2.harness.app import build_arg_parser
+
+    wdir = resolve_default_weights_dir()
+    if not (wdir / "controller_v2.pt").exists():
+        pytest.skip("Frozen controller_v2.pt not present")
+
+    # 1. Unified version consistency across package, pyproject, CITATION, and CLI --version
+    assert rl_v2.__version__ == "0.7.0"
+    repo_root = Path(__file__).resolve().parents[2]
+    assert f'version = "{rl_v2.__version__}"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'version = "{rl_v2.__version__}"' in (repo_root / "real2sim" / "pyproject.toml").read_text(encoding="utf-8")
+    assert f'version: "{rl_v2.__version__}"' in (repo_root / "CITATION.cff").read_text(encoding="utf-8")
+    with pytest.raises(SystemExit) as se:
+        build_arg_parser().parse_args(["--version"])
+    assert se.value.code == 0
+
+    q_ready = np.rad2deg(load_nominal_ready_q_rad())
+    red_frame = np.full((480, 640, 3), (45, 48, 52), dtype=np.uint8)
+    cv2.ellipse(red_frame, (320, 210), (190, 115), 0, 0, 360, (25, 25, 220), -1)
+    blank_frame = np.full((480, 640, 3), (45, 48, 52), dtype=np.uint8)
+
+    class _FaithfulRealBus:
+        def __init__(self, *, fail_id3_count: int = 0) -> None:
+            self.is_calibrated = True
+            self.protocol_version = 0
+            self.fail_id3_count = fail_id3_count
+            self.events: list[tuple[str, str, object]] = []
+            self.last_goal_write: dict[str, float] = {}
+            self.torque_state = {m: 0 for m in (*ARM_JOINTS, "gripper")}
+            self.rx_flushes = 0
+            self._pos = {j: float(q_ready[i]) for i, j in enumerate(ARM_JOINTS)}
+            self._pos["gripper"] = 18.0
+
+            class _Ser:
+                def __init__(self_s, parent) -> None:
+                    self_s._p = parent
+
+                def reset_input_buffer(self_s) -> None:
+                    self_s._p.rx_flushes += 1
+
+                def reset_output_buffer(self_s) -> None:
+                    pass
+
+            class _PH:
+                def __init__(self_ph, parent) -> None:
+                    self_ph.ser = _Ser(parent)
+                    self_ph.is_using = False
+
+            self.port_handler = _PH(self)
+            self.regs: dict[str, dict[str, int]] = {}
+            for m in (*ARM_JOINTS, "gripper"):
+                is_g = m == "gripper"
+                self.regs[m] = {
+                    "Return_Delay_Time": 0,
+                    "Operating_Mode": 0,
+                    "Phase": 0,
+                    "P_Coefficient": 16 if is_g else 32,
+                    "I_Coefficient": 0,
+                    "D_Coefficient": 32,
+                    "Max_Torque_Limit": 450 if is_g else 1000,
+                    "Torque_Limit": 300 if is_g else 1000,
+                    "Protection_Current": 220 if is_g else 500,
+                    "Overload_Torque": 25 if is_g else 90,
+                    "Maximum_Acceleration": 254,
+                    "Acceleration": 254,
+                    "Torque_Enable": 0,
+                    "Lock": 1,
+                }
+
+        def connect(self) -> None:
+            return
+
+        def disconnect(self, disable_torque: bool = False) -> None:
+            if disable_torque:
+                for m in self.torque_state:
+                    self.torque_state[m] = 0
+
+        def read(self, reg: str, motor: str, *, normalize: bool = False, num_retry: int = 0) -> int:
+            return self.regs[motor][reg]
+
+        def write(self, reg: str, motor: str, val: float | int, *, normalize: bool = True, num_retry: int = 0) -> None:
+            self.events.append(("write", f"{motor}.{reg}", val))
+            if reg in self.regs[motor]:
+                self.regs[motor][reg] = int(val)
+
+        def enable_torque(self, motors=None, num_retry: int = 0) -> None:
+            mlist = list((*ARM_JOINTS, "gripper")) if motors is None else ([motors] if isinstance(motors, str) else list(motors))
+            for m in mlist:
+                if m == "elbow_flex" and self.fail_id3_count > 0:
+                    self.fail_id3_count -= 1
+                    raise ConnectionError(
+                        "Failed to write 'Torque_Enable' on id_=3 with '1' after 1 tries. [TxRxResult] There is no status packet!"
+                    )
+                self.events.append(("enable_torque", m, 1))
+                self.torque_state[m] = 1
+                self.regs[m]["Torque_Enable"] = 1
+
+        def disable_torque(self, motors=None, num_retry: int = 0) -> None:
+            mlist = list((*ARM_JOINTS, "gripper")) if motors is None else ([motors] if isinstance(motors, str) else list(motors))
+            for m in mlist:
+                self.events.append(("disable_torque", m, 0))
+                self.torque_state[m] = 0
+                self.regs[m]["Torque_Enable"] = 0
+
+        def torque_disabled(self, motors=None):
+            bus = self
+
+            class _Ctx:
+                def __enter__(self_c):
+                    bus.disable_torque(motors)
+
+                def __exit__(self_c, *a):
+                    bus.enable_torque(motors)
+                    return False
+
+            return _Ctx()
+
+        def sync_write(self, reg: str, mapping: dict, *, normalize: bool = True, num_retry: int = 0) -> None:
+            if reg == "Goal_Position":
+                self.last_goal_write = {k: float(v) for k, v in mapping.items()}
+
+        def sync_read(self, reg: str, *, normalize: bool = True, num_retry: int = 0) -> dict:
+            if reg == "Present_Position":
+                return dict(self._pos)
+            if reg == "Present_Load":
+                # Already-signed LeRobot negative noise (-1 == -0.1%): must NOT become -102.3%!
+                return {m: -1 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Current":
+                # Bit-15 negative current (-100 * 6.5 = -650 mA): must NOT overflow to 213,000 mA!
+                return {m: (0x8000 | 100) for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Voltage":
+                return {m: 52 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Temperature":
+                return {m: 28 for m in (*ARM_JOINTS, "gripper")}
+            return {}
+
+    class _MockLeaderBus:
+        def __init__(self) -> None:
+            self._pos = {j: float(q_ready[i]) for i, j in enumerate(ARM_JOINTS)}
+            self._pos["gripper"] = 10.0  # squeezing paddle handle below 18% -> triggers bite lock at 16.5%!
+
+        def disconnect(self, disable_torque: bool = False) -> None:
+            return
+
+        def sync_read(self, reg: str, *, normalize: bool = True, num_retry: int = 0) -> dict:
+            return dict(self._pos)
+
+    class _SwitchableCam:
+        def __init__(self) -> None:
+            self.show_red = True
+
+        def read_latest_status(self, stale_timeout_s: float = 0.55):
+            fr = red_frame if self.show_red else blank_frame
+            return fr.copy(), time.perf_counter(), 0.01, True
+
+        def close(self) -> None:
+            return
+
+    # 2A. Transient id_=3 drop recovers, Goal_Position ACKed before Torque_Enable=1, bite preserved, Return-to-Rest safe!
+    bus_ok = _FaithfulRealBus(fail_id3_count=1)
+    cam = _SwitchableCam()
+    follower_obj = type("_F", (), {"bus": bus_ok})()
+    leader_obj = type("_L", (), {"bus": _MockLeaderBus()})()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = HarnessConfig(
+            mode="standby",
+            weights_dir=wdir,
+            session_dir=Path(tmp) / "real_p0_ok",
+            leader_port="",
+            sag_cal_s=0.1,
+        )
+        mgr = HarnessSessionManager(
+            cfg,
+            real_factory=lambda c: RealHarnessBackend(
+                c,
+                follower_factory=lambda _c: follower_obj,
+                leader_factory=lambda _c: (leader_obj, "mock leader online"),
+                cams_factory=lambda _c: {"wrist": cam},
+                enable_twin=False,
+            ),
+            preflight_fn=lambda _c, **_kw: {"verdict": "PASS", "can_enter_real": True, "can_connect": True, "target": "real"},
+        )
+        mgr.start()
+        try:
+            assert mgr.get_snapshot()["app_version"] == rl_v2.__version__
+            res_conn = mgr.connect_mode("real", skip_preflight=True)
+            assert res_conn["ok"] is True, res_conn
+            # v0.4.0: REAL connect stays strictly unpowered (Torque OFF) until explicit power-on passes gate!
+            assert mgr.get_snapshot()["torque_enabled"] is False
+            assert all(v == 0 for v in bus_ok.torque_state.values())
+
+            time.sleep(0.15)
+            st0 = mgr.get_snapshot()
+            assert st0["app_version"] == rl_v2.__version__
+            # P0-2 check: -1 load decoded as -0.1% (NOT -102.3%), current decoded as -650 mA (NOT 213,000 mA!)
+            assert all(abs(x - (-0.1)) < 0.2 for x in st0["load_pct"])
+            assert all(abs(x - (-650.0)) < 1.0 for x in st0["current_ma"])
+            assert st0["gripper_locked"] is False  # NO false mid-air lock!
+
+            # Start Teleop passes Pre-Power-On Gate -> Goal-Before-Torque staggered energize -> Leader squeezes to 10%
+            assert mgr.enqueue_command("teleop")["ok"] is True
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                if mgr.get_snapshot().get("gripper_locked") is True and mgr.get_snapshot().get("can_complete_prepare") is True:
+                    break
+                time.sleep(0.05)
+            assert bus_ok.rx_flushes >= 1
+            goal_idx = [i for i, e in enumerate(bus_ok.events) if e[0] == "write" and e[1].endswith(".Goal_Position")]
+            en_idx = [i for i, e in enumerate(bus_ok.events) if e[0] == "enable_torque"]
+            assert len(goal_idx) == 6 and len(en_idx) == 6 and max(goal_idx) < min(en_idx)
+            assert mgr.get_snapshot()["gripper_locked"] is True
+
+            # P0-3 check: Prepare Complete MUST preserve 16.5% squeezing target (NOT slacken to 18.0%!)
+            assert mgr.enqueue_command("complete_prepare")["ok"] is True
+            time.sleep(0.12)
+            assert bus_ok.last_goal_write["gripper"] <= 16.6
+
+            # P0-4 check: Cover wrist camera (red rubber disappears -> paddle_grasped=False, gripper_holding=True)
+            # Return-to-Rest WITHOUT paddle_removed=True MUST STILL BE REFUSED!
+            cam.show_red = False
+            time.sleep(0.15)
+            st_cov = mgr.get_snapshot()
+            assert st_cov["paddle_grasped"] is False and st_cov["gripper_holding"] is True
+            res_rr = mgr.enqueue_command("return_to_rest", {"paddle_removed": False})
+            assert res_rr["ok"] is False
+
+            # P1-1 check: disconnect_and_torque_off waits for real hardware disable_torque confirmation!
+            res_off = mgr.disconnect_and_torque_off(hand_supported=True)
+            assert res_off["ok"] is True
+            assert all(v == 0 for v in bus_ok.torque_state.values())
+        finally:
+            mgr.stop()
+
+    # 2B. Permanent id_=3 failure rolls back already-enabled IDs 1..2 (zero half-energized leak!) + Chinese hint
+    bus_dead = _FaithfulRealBus(fail_id3_count=99)
+    follower_dead = type("_F", (), {"bus": bus_dead})()
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = HarnessConfig(mode="real", weights_dir=wdir, session_dir=Path(tmp) / "real_p0_fail", leader_port="")
+        backend = RealHarnessBackend(
+            cfg,
+            follower_factory=lambda _c: follower_dead,
+            leader_factory=lambda _c: (None, "no leader"),
+            cams_factory=lambda _c: {"wrist": cam},
+            enable_twin=False,
+        )
+        backend.start()
+        try:
+            assert backend.ready_evt.wait(timeout=5.0)
+            # v0.4.0: REAL connects unpowered; triggering power-on (`hold`) fails on ID 3 and atomically rolls back IDs 1..2!
+            assert backend.get_snapshot()["torque_enabled"] is False
+            backend.enqueue_command("hold", {})
+            deadline = time.time() + 3.0
+            ev_msg = ""
+            while time.time() < deadline:
+                ev_msg = backend.get_snapshot().get("event_msg", "")
+                if "ID 3 (elbow_flex / 肘部弯曲)" in ev_msg:
+                    break
+                time.sleep(0.05)
+            assert "ID 3 (elbow_flex / 肘部弯曲)" in ev_msg
+            assert all(v == 0 for v in bus_dead.torque_state.values())
+            assert backend.get_snapshot()["torque_enabled"] is False
+        finally:
+            backend.stop()
+
+    # 2C. Launcher skips empty bare .venv when verify_imports=True and discovers real2sim/.venv
+    launcher_path = repo_root / "scripts" / "launch_balance_harness.py"
+    spec = importlib.util.spec_from_file_location("launch_balance_harness_v030", launcher_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    py_found = mod.discover_python_executable(repo_root, env={}, verify_imports=True)
+    assert mod._has_core_deps(py_found) is True

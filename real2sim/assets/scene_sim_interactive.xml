@@ -6,7 +6,7 @@
     <global offwidth="1280" offheight="960" fovy="45" />
     <quality shadowsize="4096" offsamples="4" />
     <map znear="0.01" zfar="12.0" fogstart="4.0" fogend="10.0" shadowclip="0.8" />
-    <headlight diffuse="0.30 0.31 0.33" ambient="0.20 0.21 0.23" specular="0.16 0.16 0.18" />
+    <headlight diffuse="0.55 0.55 0.57" ambient="0.26 0.26 0.28" specular="0.16 0.16 0.18" />
     <rgba haze="0.88 0.91 0.95 1" />
   </visual>
   <default>
@@ -29,9 +29,10 @@
     </default>
   </default>
   <worldbody>
-    <!-- Balanced 2-point Swiss Robotics Studio daylight lighting (zero white highlight clipping!) -->
+    <!-- Balanced 2-point Swiss Robotics Studio daylight lighting + optional directional LED desk-lamp glare slot -->
     <light name="key_light" pos="0.50 -0.55 1.40" dir="-0.25 0.35 -0.90" directional="false" castshadow="true" diffuse="0.62 0.61 0.59" specular="0.22 0.22 0.22" cutoff="68" />
     <light name="fill_light" pos="-0.55 0.65 1.15" dir="0.38 -0.45 -0.80" directional="false" castshadow="false" diffuse="0.22 0.25 0.30" specular="0.06 0.06 0.08" cutoff="75" />
+    <light name="glare_light" pos="0.48 0.30 0.56" dir="-0.22 -0.38 -0.90" directional="false" castshadow="false" diffuse="0 0 0" specular="0 0 0" cutoff="75" />
 
     <!-- Clean Matte Lab Workbench + ESD Slate Cutting Mat (high contrast for white SO-101 links & white ping-pong ball; zero red spill!) -->
     <!-- Collision bitmask stratification:
@@ -39,8 +40,26 @@
          bit 2 (2): free-body paddle (collides with desk/cradle/ball with 100% real dynamics)
          bits 1+2 (3): desk, cradle, and ping-pong ball -->
     <geom name="desk" type="plane" size="2.4 2.4 0.01" material="studio_mat" contype="3" conaffinity="3" condim="4" friction="0.75 0.005 0.0001" solref="0.010 0.18" solimp="0.95 0.99 0.0005 0.5 2" />
-    <geom name="work_pad" type="box" pos="0.23 0.0 0.0008" size="0.31 0.22 0.0008" material="pad_mat" contype="0" conaffinity="0" />
-    <geom name="work_pad_border" type="box" pos="0.23 0.0 0.0004" size="0.315 0.225 0.0004" material="pad_trim" contype="0" conaffinity="0" />
+    <geom name="work_pad" type="box" pos="0.23 0.0 0.0008" size="0.31 0.22 0.0008" material="pad_mat" contype="0" conaffinity="0" group="2" />
+    <geom name="work_pad_border" type="box" pos="0.23 0.0 0.0004" size="0.315 0.225 0.0004" material="pad_trim" contype="0" conaffinity="0" group="2" />
+
+    <!-- 16 Zero-Collision Dynamic Visual Background Prop Slots (hidden at z=-5 in studio_clean; hot-switched at runtime) -->
+    <geom name="bg_desk_right_wood" type="box" pos="0 0 -5" size="0.30 0.16 0.001" rgba="0.75 0.60 0.42 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_basket_1" type="box" pos="0 0 -5" size="0.07 0.09 0.07" rgba="0.97 0.97 0.96 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_basket_2" type="box" pos="0 0 -5" size="0.07 0.09 0.07" rgba="0.98 0.98 0.97 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_basket_3" type="box" pos="0 0 -5" size="0.07 0.09 0.07" rgba="0.98 0.98 0.97 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_snack_1" type="box" pos="0 0 -5" size="0.05 0.06 0.03" rgba="0.92 0.52 0.20 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_snack_2" type="box" pos="0 0 -5" size="0.05 0.06 0.025" rgba="0.92 0.85 0.72 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_stray_white_ball" type="sphere" pos="0 0 -5" size="0.020" rgba="0.98 0.98 0.97 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_stray_yellow_ball" type="sphere" pos="0 0 -5" size="0.036" rgba="0.95 0.86 0.16 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_pegboard_left" type="box" pos="0 0 -5" size="0.36 0.012 0.20" rgba="0.11 0.11 0.13 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_red_box_left" type="box" pos="0 0 -5" size="0.065 0.048 0.042" rgba="0.68 0.14 0.24 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_tripod_post" type="cylinder" pos="0 0 -5" size="0.014 0.15" rgba="0.12 0.12 0.14 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_clutter_box_a" type="box" pos="0 0 -5" size="0.065 0.055 0.045" rgba="0.86 0.88 0.90 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_clutter_box_b" type="box" pos="0 0 -5" size="0.055 0.040 0.030" rgba="0.24 0.48 0.78 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_clutter_cyl_a" type="cylinder" pos="0 0 -5" size="0.040 0.055" rgba="0.92 0.88 0.80 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_clutter_panel_far" type="box" pos="0 0 -5" size="0.015 0.65 0.26" rgba="0.92 0.92 0.94 0" contype="0" conaffinity="0" group="2" />
+    <geom name="bg_hand_capsule" type="capsule" pos="0 0 -5" size="0.028 0.085" rgba="0.84 0.64 0.50 0" contype="0" conaffinity="0" group="2" />
 
     <!-- Sleek Low Desk Cradle supporting the paddle blade evenly around COM (x~0.338) with side lips so handle cantilevers dead-level at z=0.057 m -->
     <body name="paddle_cradle" pos="0.342 0.0 0.0">
@@ -150,8 +169,9 @@
     <!-- Matte slate-blue studio skybox (V <= 87) so 40 mm white ping-pong ball NEVER fuses with bright sky in wrist cam -->
     <texture name="skybox" type="skybox" builtin="gradient" rgb1="0.24 0.28 0.34" rgb2="0.14 0.17 0.22" width="512" height="512" />
     <texture name="studio_grid" type="2d" builtin="checker" rgb1="0.46 0.50 0.56" rgb2="0.43 0.47 0.53" width="512" height="512" />
+    <texture name="bg_pad_tex" type="2d" builtin="flat" rgb1="0.25 0.30 0.36" width="512" height="512" />
     <material name="studio_mat" texture="studio_grid" texrepeat="28 28" reflectance="0.03" roughness="0.86" specular="0.05" />
-    <material name="pad_mat" rgba="0.25 0.30 0.36 1.0" roughness="0.90" specular="0.04" />
+    <material name="pad_mat" texture="bg_pad_tex" texrepeat="1 1" rgba="1.0 1.0 1.0 1.0" roughness="0.90" specular="0.04" />
     <material name="pad_trim" rgba="0.34 0.40 0.48 1.0" roughness="0.85" specular="0.05" />
     <material name="cradle_dark" rgba="0.16 0.19 0.24 1.0" roughness="0.58" specular="0.14" />
     <material name="cradle_rail" rgba="0.24 0.29 0.35 1.0" roughness="0.52" specular="0.16" />
@@ -176,7 +196,7 @@
     <material name="so101_white" rgba="0.95 0.95 0.94 1.0" roughness="0.48" specular="0.18" />
     <material name="servo_matte_black" rgba="0.12 0.13 0.15 1.0" roughness="0.52" specular="0.22" />
     <material name="cam_mount_yellow" rgba="0.96 0.76 0.14 1.0" roughness="0.45" specular="0.20" />
-    <material name="ball_white_mat" rgba="0.98 0.98 0.98 1.0" emission="0.45" roughness="0.55" specular="0.08" />
+    <material name="ball_white_mat" rgba="0.98 0.98 0.98 1.0" emission="0.15" roughness="0.55" specular="0.08" />
 
     <mesh name="cn2_wood_core" file="../../../../real2sim/assets/cn2_paddle/cn2_wood_core.stl" />
     <mesh name="cn2_red_rubber" file="../../../../real2sim/assets/cn2_paddle/cn2_red_rubber.stl" />

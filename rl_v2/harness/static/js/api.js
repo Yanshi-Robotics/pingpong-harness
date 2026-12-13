@@ -109,6 +109,8 @@ export function reconnectStreams() {
   const ts = Date.now();
   const w = document.getElementById("imgWrist");
   const m = document.getElementById("imgMujoco");
+  const tp = document.getElementById("imgTopPip");
   if (w) w.src = "/stream/wrist?t=" + ts;
   if (m) m.src = "/stream/mujoco?t=" + ts;
+  if (tp) tp.src = "/stream/top?t=" + ts;
 }

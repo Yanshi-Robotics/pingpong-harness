@@ -314,6 +314,8 @@ html, body {
 }
 
 #vpMujoco { cursor: grab; }
+#vpMujoco.orbiting { cursor: grabbing; }
+#vpMujoco.panning { cursor: move; }
 #vpMujoco.dragging-ball { cursor: crosshair; box-shadow: inset 0 0 0 2px #34d399; }
 #vpMujoco.drop-hover { box-shadow: inset 0 0 0 2px #38bdf8; }
 
@@ -366,6 +368,32 @@ html, body {
   padding: 2px;
   border-radius: 6px;
   backdrop-filter: blur(4px);
+}
+
+.sim-bg-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-right: 4px;
+  padding-right: 5px;
+  border-right: 1px solid rgba(148, 163, 184, 0.35);
+}
+
+.sim-bg-select {
+  appearance: auto;
+  background: rgba(15, 23, 42, 0.82);
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.42);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sim-bg-select option {
+  background: #0f172a;
+  color: #f8fafc;
 }
 
 .cam-pill {
@@ -495,9 +523,9 @@ html, body {
 
 .joint-row {
   display: grid;
-  grid-template-columns: 74px 48px minmax(0, 1fr) 34px 36px;
+  grid-template-columns: 64px 44px 42px minmax(0, 1fr) 32px 34px;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   font-family: var(--mono);
   font-size: 11px;
 }
@@ -566,6 +594,131 @@ html, body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* v0.4.0 3-Entry Prepare Method Bar & Dual RL Task Switcher */
+.prep-method-bar {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  background: var(--surface-2);
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+.pm-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 6px 4px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+.pm-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--surface);
+}
+.pm-btn.active {
+  background: var(--surface);
+  color: var(--blue);
+  border-color: var(--blue-bd);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+.pm-btn.pm-disabled,
+.pm-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.lift-banner {
+  border-color: var(--emerald-bd);
+  background: var(--emerald-bg);
+}
+
+.rl-task-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  background: var(--surface-2);
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+.rt-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 6px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+.rt-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--surface);
+}
+.rt-btn.active {
+  background: var(--surface);
+  color: var(--emerald);
+  border-color: var(--emerald-bd);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+.rt-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.rt-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--emerald-bg);
+  color: var(--emerald);
+}
+.rt-tag.warn {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+
+.rl-juggle-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--amber-bd);
+}
+.rjb-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.rjb-tape-chk {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+}
+.rjb-warn {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--amber);
+  line-height: 1.35;
 }
 
 /* ==================== RIGHT SIDEBAR (Workflow Rail + Stage Panel + Safety Footer) ==================== */
@@ -1262,7 +1415,7 @@ html, body {
 
 .dock-slider-row {
   display: grid;
-  grid-template-columns: 54px minmax(0, 1fr) 40px;
+  grid-template-columns: 54px minmax(0, 1fr) 46px;
   align-items: center;
   gap: 6px;
   font-size: 11px;
@@ -1543,3 +1696,198 @@ kbd {
 .chart-head { display: flex; justify-content: space-between; font-size: 11px; font-weight: 600; margin-bottom: 3px; }
 .chart-head .val { font-family: var(--mono); color: var(--ink-secondary); }
 .chart-svg { width: 100%; height: 74px; display: block; }
+
+/* ==================== v0.7.0 Motor Torque Pill, Force Release, Level Trim, Multi-Policy & Top-Cam PiP ==================== */
+.motor-tq-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 4px;
+  text-align: center;
+  background: var(--surface-2);
+  color: var(--ink-muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.motor-tq-pill.on {
+  background: var(--emerald-bg);
+  color: var(--emerald);
+  border-color: var(--emerald-bd);
+}
+.motor-tq-pill.err {
+  background: var(--red-bg);
+  color: var(--red);
+  border-color: var(--red-bd);
+}
+.btn-mini-release {
+  border: 1px solid var(--amber-bd);
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn-mini-release:hover {
+  background: var(--amber);
+  color: #ffffff;
+}
+.btn-mini-release.urgent {
+  border-color: var(--red);
+  background: var(--red);
+  color: #ffffff;
+}
+
+/* Top-Cam Picture-in-Picture overlay inside Wrist Viewport */
+.top-cam-pip {
+  position: absolute;
+  right: 8px;
+  bottom: 34px;
+  width: 34%;
+  max-width: 196px;
+  min-width: 132px;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  background: #0f172a;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  z-index: 6;
+  pointer-events: none;
+}
+.top-pip-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px;
+  background: rgba(15, 23, 42, 0.86);
+  color: #e2e8f0;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+.top-cam-pip img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+}
+
+/* Policy selector & sensor fusion row */
+.policy-pick-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.policy-pick-row.compact {
+  padding: 0;
+  background: transparent;
+  border: none;
+}
+.pp-lbl {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+.pp-select {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+}
+.pp-select:disabled { opacity: 0.55; cursor: not-allowed; }
+.rjb-sensor-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 5-DoF Level Trim & Bench Zero Calibration Box */
+.level-trim-box {
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  padding: 6px 9px;
+}
+.lt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink);
+  list-style: none;
+}
+.lt-body {
+  margin-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.lt-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lt-lbl {
+  width: 58px;
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+}
+.lt-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.btn-trim {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn-trim:hover:not(:disabled) {
+  border-color: var(--blue);
+  color: var(--blue);
+  background: var(--blue-bg);
+}
+.btn-trim:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-trim-save {
+  font-family: var(--sans);
+  background: var(--emerald-bg);
+  border-color: var(--emerald-bd);
+  color: var(--emerald);
+  font-weight: 700;
+}
+.btn-trim-save:hover:not(:disabled) {
+  background: var(--emerald);
+  color: #ffffff;
+}
+.lt-zero-val {
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}

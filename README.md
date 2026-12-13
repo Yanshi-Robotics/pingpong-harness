@@ -20,42 +20,48 @@
 
 ---
 
-## 一、3 分钟零硬件极速上手（开箱即玩 3D 仿真）
+## 一、3 分钟极速上手（SIM / REAL 统一入口）
 
-仓库已直接内置经 SHA-256 校验的冻结 V2 模型（`rl_v2/weights/`，共 `760 KB`），**无需物理机械臂、无需外网下载大文件**即可启动交互控制台。
+仓库已直接内置经 SHA-256 校验的冻结 V2.1 模型（`rl_v2/weights/`，共 `760 KB`），**SIM 仿真与 REAL 真机共用同一条启动命令**，无需按模式拼接不同命令行参数，也无需物理机械臂或外网下载大文件即可开箱体验。
 
 ### 方式 A：使用 `uv`（推荐，2 条命令）
 
 ```bash
-git clone https://github.com/Yanshi-Robotics/Lets-Build-Robots-S1-SO101-PingPong-RL-Sim2Real.git
-cd Lets-Build-Robots-S1-SO101-PingPong-RL-Sim2Real
+git clone https://github.com/Yanshi-Robotics/pingpong-harness.git
+cd pingpong-harness
 uv sync
 uv run so101-balance-harness
 ```
 
-### 方式 B：标准 `python -m venv` + `pip`
+### 方式 B：标准 `python -m venv` + `pip`（或便携启动脚本）
 
 ```bash
-git clone https://github.com/Yanshi-Robotics/Lets-Build-Robots-S1-SO101-PingPong-RL-Sim2Real.git
-cd Lets-Build-Robots-S1-SO101-PingPong-RL-Sim2Real
+git clone https://github.com/Yanshi-Robotics/pingpong-harness.git
+cd pingpong-harness
 
 # Linux / macOS
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 so101-balance-harness
-# 或使用跨平台一键脚本（自动识别已激活 venv / .venv 与 MUJOCO_GL）：
+
+# 或直接使用便携脚本（自动识别已激活 venv / .venv 与 MUJOCO_GL）：
 ./scripts/launch_balance_harness.sh
 ```
 
 ```powershell
-# Windows (PowerShell) — 零硬件 SIM 仿真开箱即用
+# Windows (PowerShell) — 同一条命令直接启动
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e .
 so101-balance-harness
 # 或：.\scripts\launch_balance_harness.ps1
 ```
+
+> **为什么只需要这一条统一入口？**
+> - 无参数启动后默认进入 **`Select Mode` 待机页**（不占用串口、不打开相机、不启动仿真），所有模式选择、只读体检与硬件连接都在网页内完成；
+> - **自动识别实体主臂（Leader）**：插上已标定的实体主臂时，进入 `SIM` 会自动以零力矩只读方式挂接主臂，进入 `REAL` 则直接用于遥操；**未插实体主臂时不会阻塞 `SIM`**，系统会自动切换为网页虚拟 6 轴滑块与一键快捷摆拍；
+> - 如需从 `SIM` 切换到 `REAL`（或反向切换），直接在页面底部点击 **`停止并结束` → `断开并卸力`** 返回 `Select Mode` 即可，全程无需重启服务或更换启动命令。
 
 启动后在浏览器打开 **`http://127.0.0.1:8180/`**（单屏 `100vh` 零滚动工作台；点击右上角 **`?`** 查看详细说明、切换 **`Poly2 / MLP`** 与 `10s 自动定住`、查阅历史 Run 回放，或切换 **`中文 / EN`** 与 **浅色 / 深色主题**）：
 
@@ -65,8 +71,43 @@ so101-balance-harness
    - **`▶ Start RL Mode`**：启动策略后，在 **SIM 模式** 下按住右侧 **40 mm 物理白球**（或直接抓取拍面/桌面上的球）拖到左侧 **MuJoCo 3D 视口**空中任意位置（滚轮可调离拍落高 `8–180 mm`，默认 `50 mm`，显示实时重力铅垂线），松手后按真实重力（`-9.81 m/s²`）与乒乓球弹性碰撞（`e ≈ 0.65–0.70`）自由坠落——轻放拍面或低空垂直落拍弹跳均能自动阻尼稳停贴拍，松在拍外则自然掉到桌面而不被删除（左侧雷达严格仅展示视觉识别模型输出，与放球物理完全解耦）；在 **REAL 模式** 下腕摄切换真实画面、MuJoCo 同步镜像真实关节且禁用模拟放球，直接轻放或低距离垂直轻落实体球上拍。识别到白球即 30 Hz RL 阻尼稳球，球离开拍面后归档 **H.264 视频 + 4 联 5V 遥测曲线** 并**自动平滑恢复至 Prepare 姿态**等待下一次放球；
    - **`⏹ Cancel RL Mode`**：立刻停止策略与回位动作，恢复原地定住不动（忽略拍面上的球）。
 4. **常驻底部安全区（任意模式可见）**：
-   - **`🛑 紧急停止`**（快捷键 `Space`）：`<35 ms` 立刻原地定住，弹出「▶ 恢复运行」或「⚡ 断开并卸力」；
-   - **`⏹ 停止并结束`**：弹出「🏠 回到 REST 位（Alice 防刮桌 3 航点闭环收回）」或「⚡ 断开并卸力（返回 Select Mode）」。
+   - **`🛑 紧急停止`**（快捷键 `Space`）：`<35 ms` 立刻原地定住（未上电态保持卸力），弹出「▶ 恢复运行」或「⚡ 断开并卸力」；
+   - **`⏹ 停止并结束`**：弹出「🏠 回到 REST 位（防刮桌 3 航点闭环收回；Manual/胶带模式全程保持夹爪闭合不强张）」或「⚡ 断开并卸力（返回 Select Mode）」。
+
+### 完整状态机与交互流程（`v0.4.0`）
+
+> **核心安全原则**：`Manual` 模式下默认保持 **未上电（`Torque OFF`）**；无论 `Manual → Lock & Lift to Ready` 还是 `Teleop → Start Teleop`，**任何触发舵机上电的操作必须先通过实时「上电前安全检测」（总线 6/6、5V 电压 `> 4.4 V`、温度 `< 55 °C`、编码器限位、急停态、腕摄红胶皮/主臂前提），任一项不合格即禁止上电**。
+
+```mermaid
+flowchart TD
+    S0["1. Select Mode: SIM 仿真 / REAL 真机 (连接后默认未上电 Torque OFF)"] --> PSEL
+
+    subgraph PREP["2. Prepare Mode (三入口 · 默认零上电)"]
+        PSEL["选择 Prepare 方式"] --> PM["Manual (默认 · 未上电 Torque OFF): 手工装拍/贴胶带 + 腕摄红胶皮对齐框"]
+        PSEL --> PT["Teleop (主臂遥操): 进入前未上电，启动前须通过上电门禁"]
+        PSEL --> PV["VLA (自动抓拍 · 敬请期待): 保留按钮占位，当前置灰不可点击"]
+
+        PM --> GATE1{"上电前安全检测: 总线 / 5V / 温控 / 编码器 / 红胶皮入镜"}
+        GATE1 -- "任一不合格" --> BLOCK1["禁止上电: 按钮禁用 + 红字逐项提示"]
+        GATE1 -- "全部 PASS" --> LIFT["Lock & Lift to Ready: 0° 跳变原地锁稳 → 3 航点防刮桌慢速抬平至 q_ready"]
+
+        PT --> GATE2{"上电前安全检测: 总线 / 5V / 温控 / 编码器 / 主臂就绪"}
+        GATE2 -- "任一不合格" --> BLOCK2["禁止上电"]
+        GATE2 -- "全部 PASS" --> TEL["Start Teleop → Prepare Complete: 软追随抓拍 + 自动腕部调平"]
+    end
+
+    LIFT --> RSEL
+    TEL --> RSEL
+
+    subgraph RLM["3. RL Mode (双策略任务模式 · 单腕摄闭环)"]
+        RSEL["选择 RL 任务模式"] --> RB["RL Mode · Balance (默认主力): V3 Quiet-5V 平衡策略 · 无需胶带"]
+        RSEL --> RJ["RL Mode · 击球/颠球 (5-15 cm): Juggle V1 先稳后拍策略 · 需胶带确认"]
+        RB --> RUN["Start RL Mode / Cancel RL Mode"]
+        RJ --> RUN
+    end
+
+    RUN --> RET["Stop & End (System-0 慢速回 REST 落桌): Manual/胶带模式全程保持夹爪闭合 → 落稳后卸力"]
+```
 
 ---
 
@@ -78,11 +119,10 @@ so101-balance-harness
 | **macOS** (Apple Silicon / Intel) | 完整支持 | 实验支持（通过 LeRobot） | 自动留空走原生 CGL | `/dev/cu.usbmodem*` | `brew install ffmpeg` |
 | **Windows 10/11** | 完整支持 | 实验支持（跳过 POSIX 裸总线探测） | 自动留空走原生 WGL | `COM3`, `COM4`（自动扫描） | `winget install Gyan.FFmpeg` |
 
-> **CLI 与脚本常用参数**：
-> - `so101-balance-harness`（无参默认进入 `STANDBY` 待机页）
-> - `so101-balance-harness --mode sim --leader-port ""`（跳过实体主臂直连纯仿真）
-> - `so101-balance-harness --port 8181 --weights-dir /path/to/weights`（自定义端口与权重目录）
-> - `HARNESS_PYTHON=/path/to/python ./scripts/launch_balance_harness.sh`（显式指定解释器）
+> **进阶 / 可选命令行覆盖参数**（日常使用均无需指定，直接用上方统一入口即可）：
+> - `so101-balance-harness --port 8181 --weights-dir /path/to/weights`（自定义监听端口或外部权重目录）
+> - `HARNESS_PYTHON=/path/to/python ./scripts/launch_balance_harness.sh`（本机存在多个虚拟环境时显式指定 Python 解释器）
+> - `so101-balance-harness --leader-port ""`（仅用于自动化测试或显式屏蔽已插主臂串口，不探测实体主臂）
 
 ---
 

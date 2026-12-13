@@ -22,29 +22,60 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
-def discover_python_executable(repo_root: Path = REPO_ROOT, env: dict[str, str] | None = None) -> str:
-    """Resolve Python executable in portable open-source priority order."""
+def _has_core_deps(python_exe: str) -> bool:
+    try:
+        res = subprocess.run(
+            [python_exe, "-c", "import mujoco, cv2, torch, numpy"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def discover_python_executable(
+    repo_root: Path = REPO_ROOT,
+    env: dict[str, str] | None = None,
+    *,
+    verify_imports: bool = False,
+) -> str:
+    """Resolve Python executable in portable open-source priority order.
+
+    When `verify_imports=True`, skips bare/empty venvs that lack core runtime packages
+    (`mujoco, cv2, torch, numpy`) and continues checking downstream candidate venvs.
+    """
     e = os.environ if env is None else env
     explicit = (e.get("HARNESS_PYTHON") or "").strip()
     if explicit and Path(explicit).is_file():
         return explicit
 
+    candidates: list[Path] = []
     for var in ("VIRTUAL_ENV", "CONDA_PREFIX"):
         base = (e.get(var) or "").strip()
         if base:
-            cand = _venv_python(Path(base))
-            if cand.is_file():
-                return str(cand)
+            candidates.append(_venv_python(Path(base)))
 
-    candidates = [
-        _venv_python(repo_root / ".venv"),
-        _venv_python(repo_root.parent / "Lets-Build-Robots-S1-SO101-VLA" / ".venv"),
-        _venv_python(repo_root / "balance" / ".venv"),
-    ]
+    candidates.extend(
+        [
+            _venv_python(repo_root / ".venv"),
+            _venv_python(repo_root / "real2sim" / ".venv"),
+            _venv_python(repo_root.parent / "Lets-Build-Robots-S1-SO101-VLA" / ".venv"),
+            _venv_python(repo_root / "balance" / ".venv"),
+        ]
+    )
+
+    first_existing: str | None = None
     for cand in candidates:
         if cand.is_file():
-            return str(cand)
-    return sys.executable
+            s = str(cand)
+            if first_existing is None:
+                first_existing = s
+            if (not verify_imports) or _has_core_deps(s):
+                return s
+    return first_existing or sys.executable
 
 
 def detect_mujoco_gl(python_exe: str, platform: str = sys.platform, env: dict[str, str] | None = None) -> str | None:
@@ -68,14 +99,8 @@ def detect_mujoco_gl(python_exe: str, platform: str = sys.platform, env: dict[st
 
 
 def main(argv: list[str] | None = None) -> int:
-    py = discover_python_executable()
-    check = subprocess.run(
-        [py, "-c", "import mujoco, cv2, torch, numpy"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    if check.returncode != 0:
+    py = discover_python_executable(verify_imports=True)
+    if not _has_core_deps(py):
         print(f"[HARNESS] Missing core dependencies in: {py}", file=sys.stderr)
         print("[HARNESS] Run `uv sync` or `pip install -e .` inside the repository first.", file=sys.stderr)
         return 1

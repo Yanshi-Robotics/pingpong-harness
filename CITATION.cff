@@ -1,10 +1,10 @@
 cff-version: 1.2.0
 message: "If you use this codebase, Real2Sim calibration pipeline, RL policy, or interactive 5V test harness in your research or robotics curriculum, please cite it as below."
-title: "Let's Build Robots — Season 1: SO-101 5V Ping-Pong Balancing RL & Sim2Real"
-version: "0.2.0"
-date-released: "2026-12-05"
+title: "pingpong-harness — SO-101 5V Ping-Pong Balancing & Juggling RL Sim2Real"
+version: "0.7.0"
+date-released: "2026-12-11"
 license: "Apache-2.0"
-repository-code: "https://github.com/Yanshi-Robotics/Lets-Build-Robots-S1-SO101-PingPong-RL-Sim2Real"
+repository-code: "https://github.com/Yanshi-Robotics/pingpong-harness"
 url: "https://www.yanshirobotics.com/learn/lets-build-robots/season-1"
 authors:
   - family-names: "Liu"

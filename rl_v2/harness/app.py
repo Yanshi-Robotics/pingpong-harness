@@ -20,6 +20,7 @@ import sys
 import threading
 from pathlib import Path
 
+from rl_v2 import __version__ as APP_VERSION
 from rl_v2.harness.config import (
     HarnessConfig,
     default_follower_port,
@@ -32,6 +33,7 @@ from rl_v2.harness.server import HarnessHTTPServer
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Interactive Sim & Real 5 V RL Ping-Pong Balance Test Harness.")
+    p.add_argument("--version", action="version", version=f"so101-balance-harness {APP_VERSION}")
     p.add_argument(
         "--mode",
         choices=["standby", "sim", "real"],
@@ -42,7 +44,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8180)
     p.add_argument("--weights-dir", type=Path, default=resolve_default_weights_dir())
-    p.add_argument("--mapper", choices=["poly2", "mlp"], default="poly2")
+    p.add_argument("--juggle-weights-dir", type=Path, default=None, help="Optional isolated directory containing controller_juggle_v1.pt")
+    p.add_argument("--mapper", choices=["poly2", "mlp", "cnn_v3"], default="poly2")
+    p.add_argument("--cnn-thresh", type=float, default=0.85, help="Ball detection probability threshold for VisionNet V3 (--mapper cnn_v3)")
+    p.add_argument("--prepare-method", choices=["manual", "teleop"], default="manual", help="Default Prepare Mode entry: manual (unpowered mounting) or teleop")
+    p.add_argument("--rl-task", choices=["balance", "juggle"], default="balance", help="Default RL Mode task: balance (V3) or juggle (5-15 cm)")
     p.add_argument("--session-dir", type=Path, default=None, help="Custom output directory for runs")
     p.add_argument("--auto-stop-10s", action="store_true", help="Automatically return to HOLD upon hitting 10.0 s")
     p.add_argument("--max-rl-s", type=float, default=30.0, help="Max continuous RL seconds before auto-HOLD")
@@ -76,7 +82,11 @@ def main(argv: list[str] | None = None) -> None:
         host=a.host,
         port=int(a.port),
         weights_dir=a.weights_dir,
+        juggle_weights_dir=a.juggle_weights_dir,
         mapper_type=a.mapper,
+        cnn_ball_thresh=float(a.cnn_thresh),
+        prepare_method=str(a.prepare_method),
+        rl_task_mode=str(a.rl_task),
         session_dir=a.session_dir,
         auto_stop_at_10s=bool(a.auto_stop_10s),
         max_rl_s=float(a.max_rl_s),
@@ -116,7 +126,7 @@ def main(argv: list[str] | None = None) -> None:
     signal.signal(signal.SIGTERM, _shutdown)
 
     print(f"============================================================", flush=True)
-    print(f"  SO-101 5V RL Ping-Pong Balance Harness ({cfg.mode.upper()}{' DRY-RUN' if cfg.dry_run else ''})", flush=True)
+    print(f"  SO-101 5V RL Ping-Pong Balance Harness v{APP_VERSION} ({cfg.mode.upper()}{' DRY-RUN' if cfg.dry_run else ''})", flush=True)
     print(f"  Web UI      : http://{cfg.host}:{cfg.port}/", flush=True)
     print(f"  Weights     : {cfg.weights_dir} (mapper={cfg.mapper_type})", flush=True)
     if cfg.mode == "standby":

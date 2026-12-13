@@ -50,6 +50,77 @@ _V4L2_CAP_VIDEO_CAPTURE = 0x00000001
 _V4L2_CAP_DEVICE_CAPS = 0x80000000
 
 
+class SerialPortLock:
+    """Cross-process non-blocking POSIX flock tied to `os.path.realpath(port)` (no-op on non-chr/Windows).
+
+    Shared across `preflight.py`, `RealHarnessBackend`, and `SimHarnessBackend` so two processes
+    or threads never interleave half-duplex Feetech STS3215 serial frames.
+    """
+
+    def __init__(self, port: str) -> None:
+        self.port = (port or "").strip()
+        self.real_port: str = os.path.realpath(self.port) if self.port else ""
+        self._fd: int | None = None
+
+    def acquire(self) -> tuple[bool, str]:
+        if not self.real_port or fcntl is None:
+            return True, ""
+        try:
+            st = os.stat(self.real_port)
+        except OSError:
+            return True, ""
+        if not stat.S_ISCHR(st.st_mode):
+            return True, ""
+        lock_path = Path("/tmp") / f"so101_lock_{self.real_port.replace('/', '_')}.lock"
+        fd: int | None = None
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._fd = fd
+            return True, ""
+        except BlockingIOError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return (
+                False,
+                f"串口 {self.real_port} 已被另一进程独占锁定，请先关闭其他遥操/控制脚本后重试。",
+            )
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            return True, ""
+
+    def release(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "SerialPortLock":
+        ok, msg = self.acquire()
+        if not ok:
+            raise BlockingIOError(msg)
+        return self
+
+    def __exit__(self, *_exc: Any) -> bool:
+        self.release()
+        return False
+
+
 def discover_serial_ports() -> list[dict[str, str]]:
     """List available Linux/macOS/Windows serial devices (preferring stable /dev/serial/by-id bindings)."""
     found: list[dict[str, str]] = []
@@ -264,9 +335,14 @@ def probe_so101_servo_bus(
             low_volt_desc: list[str] = []
             hw_err_desc: list[str] = []
             overheat_desc: list[str] = []
+            energized_ids: list[int] = []
+            torque_map: dict[int, bool | None] = {}
+            status_flags_map: dict[int, list[str]] = {}
             min_v_seen: float | None = None
             max_t_seen: int = 0
             eff_rounds = max(1, int(rounds))
+
+            _err_names = {1: "voltage", 2: "angle_sensor", 4: "overheat", 8: "overcurrent", 32: "overload"}
 
             for mid, jname, zh_name in SO101_SERVO_SPEC:
                 ok_cnt = 0
@@ -290,6 +366,28 @@ def probe_so101_servo_bus(
                             last_err = int(resp[4])
                             last_v = round(int(resp[11]) / 10.0, 1)
                             last_t = int(resp[12])
+                # Also read 1-byte Torque_Enable (addr 0x28 = 40) so pre-energized servos are visible!
+                te_val: int | None = None
+                if ok_cnt > 0:
+                    chk_te = (~(mid + 0x04 + 0x02 + 0x28 + 0x01)) & 0xFF
+                    pkt_te = bytes([0xFF, 0xFF, mid, 0x04, 0x02, 0x28, 0x01, chk_te])
+                    resp_te = _txrx(pkt_te, 7, 0.035)
+                    if (
+                        len(resp_te) >= 7
+                        and resp_te[0] == 0xFF
+                        and resp_te[1] == 0xFF
+                        and resp_te[2] == mid
+                        and resp_te[3] == 3
+                        and ((~sum(resp_te[2:6])) & 0xFF) == resp_te[6]
+                    ):
+                        te_val = int(resp_te[5])
+                torque_map[mid] = (bool(te_val != 0) if te_val is not None else None)
+                if te_val is not None and te_val != 0:
+                    energized_ids.append(mid)
+                flags = [nm for bit, nm in _err_names.items() if last_err & bit]
+                if last_err and not flags:
+                    flags = [f"0x{last_err:02x}"]
+                status_flags_map[mid] = flags
                 if ok_cnt == 0:
                     missing_desc.append(f"ID {mid} ({jname}/{zh_name})")
                 else:
@@ -305,7 +403,7 @@ def probe_so101_servo_bus(
                         if last_t >= max_temp_c:
                             overheat_desc.append(f"ID {mid} ({last_t}°C)")
                     if last_err != 0:
-                        hw_err_desc.append(f"ID {mid} (err=0x{last_err:02x})")
+                        hw_err_desc.append(f"ID {mid} ({jname}: {'/'.join(flags)}, err=0x{last_err:02x})")
         finally:
             os.close(fd)
     except OSError as exc:
@@ -360,11 +458,15 @@ def probe_so101_servo_bus(
         }
 
     v_str = f"{min_v_seen:.1f}V" if min_v_seen is not None else "--V"
+    te_note = f" · 已上电 ID {energized_ids}（Manual 连接将自动卸力）" if energized_ids else " · 全臂已卸力"
     return {
         "ok": True,
-        "current_value": f"6/6 舵机在线 (ID 1–6 · {v_str} · 最高 {max_t_seen}°C · 0 丢包)",
+        "current_value": f"6/6 舵机在线 (ID 1–6 · {v_str} · 最高 {max_t_seen}°C · 0 丢包{te_note})",
         "fix_hint_zh": "",
         "online_ids": online_ids,
+        "energized_ids": energized_ids,
+        "torque_map": torque_map,
+        "status_flags_map": status_flags_map,
         "min_voltage_v": min_v_seen,
         "max_temp_c": max_t_seen,
     }
@@ -444,6 +546,14 @@ def probe_lerobot_calibration_match(
     except OSError as exc:
         return {"ok": False, "current_value": f"串口不可访问 ({exc})", "fix_hint_zh": "请检查串口路径。"}
 
+    port_lock = SerialPortLock(port)
+    lock_ok, lock_msg = port_lock.acquire()
+    if not lock_ok:
+        return {
+            "ok": False,
+            "current_value": "串口已被其他进程独占锁定",
+            "fix_hint_zh": lock_msg,
+        }
     try:
         if role == "follower":
             from lerobot.robots.so_follower.config_so_follower import SO101FollowerConfig
@@ -493,6 +603,8 @@ def probe_lerobot_calibration_match(
             "current_value": f"标定核验异常 ({type(exc).__name__})",
             "fix_hint_zh": f"无法验证 {role} 标定匹配：{exc}",
         }
+    finally:
+        port_lock.release()
 
 
 def run_real_hardware_preflight(

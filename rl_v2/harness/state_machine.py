@@ -16,8 +16,8 @@ from typing import Callable
 
 import numpy as np
 
-from rl_v2.env_cn2 import BLADE_RADIUS_M, FdVelV2
-from rl_v2.harness.config import HarnessConfig
+from rl_v2.env_cn2 import BLADE_RADIUS_M, FdVelV2, point_on_cn2_blade_mm
+from rl_v2.harness.config import ARM_JOINT_LIMITS_DEG, HarnessConfig
 
 ARM_JOINT_LABELS_ZH: tuple[str, ...] = (
     "肩转 (shoulder_pan)",
@@ -26,6 +26,13 @@ ARM_JOINT_LABELS_ZH: tuple[str, ...] = (
     "腕俯 (wrist_flex)",
     "腕转 (wrist_roll)",
 )
+_ARM_LO_DEG = np.array([lo for lo, _ in ARM_JOINT_LIMITS_DEG], dtype=np.float64)
+_ARM_HI_DEG = np.array([hi for _, hi in ARM_JOINT_LIMITS_DEG], dtype=np.float64)
+
+
+def clip_arm_joints_deg(q_deg: np.ndarray) -> np.ndarray:
+    """Clamp all 5 arm joints strictly inside calibrated physical/software stops (prevents integrator windup)."""
+    return np.clip(np.asarray(q_deg, dtype=np.float64), _ARM_LO_DEG, _ARM_HI_DEG)
 
 
 def compute_leader_alignment(
@@ -33,13 +40,15 @@ def compute_leader_alignment(
     leader_deg: np.ndarray | None,
     max_align_deg: float = 15.0,
 ) -> tuple[bool, float | None, str | None, list[float]]:
-    """Compute wrapped per-joint Leader-Follower mismatch. Returns `(aligned, max_diff, worst_joint_zh, diffs)`."""
+    """Compute linear per-joint Leader-Follower mismatch (Position Mode, zero +-180 wrap).
+
+    Returns `(aligned, max_diff, worst_joint_zh, diffs)`.
+    """
     if leader_deg is None:
         return False, None, None, []
     q_f = np.asarray(q_cur_deg, dtype=np.float64)
     q_l = np.asarray(leader_deg, dtype=np.float64)
     diffs = np.abs(q_l - q_f)
-    diffs[4] = np.abs((diffs[4] + 180.0) % 360.0 - 180.0)
     worst_idx = int(np.argmax(diffs))
     max_diff = float(diffs[worst_idx])
     return max_diff <= float(max_align_deg), round(max_diff, 1), ARM_JOINT_LABELS_ZH[worst_idx], [round(float(x), 1) for x in diffs]
@@ -91,6 +100,10 @@ class StepInput:
     temp_c: np.ndarray  # (6,)
     leader_deg: np.ndarray | None = None  # (5,) when in TELEOP
     leader_grip_pct: float | None = None
+    grip_cmd_prev_pct: float | None = None  # Last applied gripper command (preserves bite on HOLD transitions)
+    top_uv_norm: np.ndarray | None = None  # (2,) optional overhead Top-camera normalized ball position
+    top_h_cm: float = 0.0  # optional overhead Top-camera height estimate (cm)
+    top_visible: bool = False  # True when overhead Top camera tracks ball inside blade ROI
 
 
 @dataclass
@@ -121,10 +134,12 @@ class BalanceHarnessFSM:
         cfg: HarnessConfig,
         policy_fn: Callable[[np.ndarray], np.ndarray],
         act_hist: int = 4,
+        juggle_supervisor: Any | None = None,
     ) -> None:
         self.cfg = cfg
         self.policy_fn = policy_fn
         self.act_hist = int(act_hist)
+        self.juggle_supervisor = juggle_supervisor
 
         self.mode: HarnessMode = HarnessMode.IDLE
         self.torque_enabled: bool = False
@@ -136,6 +151,7 @@ class BalanceHarnessFSM:
         # RL runtime buffers
         self.q_home_deg = np.zeros(5, dtype=np.float64)
         self.q_sag_bias_deg = np.zeros(5, dtype=np.float64)
+        self._q_rl_anchor_deg = np.zeros(5, dtype=np.float64)
         self.q_rl_target_rad = np.zeros(5, dtype=np.float64)
         self._sag_samples: list[np.ndarray] = []
         self._armed_t0: float = 0.0
@@ -252,6 +268,8 @@ class BalanceHarnessFSM:
         self._fd.reset()
         self._hist[:] = 0.0
         self._last_ball_obs[:] = 0.0
+        if self.juggle_supervisor is not None:
+            self.juggle_supervisor.reset()
         self._last_event = f"RL ARMED: calibrating static sag ({self.cfg.sag_cal_s:.1f}s), then place white ball..."
         return True, self._last_event
 
@@ -271,6 +289,8 @@ class BalanceHarnessFSM:
         self._fd.reset()
         self._hist[:] = 0.0
         self._last_ball_obs[:] = 0.0
+        if self.juggle_supervisor is not None:
+            self.juggle_supervisor.reset()
         self._last_event = "RL 已自动恢复待球：在拍面放上白球即刻开始平衡！"
         return True, self._last_event
 
@@ -303,14 +323,18 @@ class BalanceHarnessFSM:
         self._last_vis_p_norm = p_seed.copy()
         self._hist[:] = 0.0
         self._fd.reset()
+        if self.juggle_supervisor is not None:
+            self.juggle_supervisor.reset()
         # Seed FdVelV2 with first valid detection so initial velocity = 0
         self._last_ball_obs = self._fd.update(p_seed, visible=True)
         self._last_dist_mm = float(np.hypot(p_seed[0], p_seed[1]) * BLADE_RADIUS_M * 1000.0)
-        # Initialize RL target at current pose + measured static gravity-sag feed-forward!
+        # Initialize RL target at current pose + measured static gravity-sag feed-forward (clamped to all 5 stops!)
         if self._sag_samples:
             self.q_sag_bias_deg = np.clip(np.mean(self._sag_samples, axis=0), -10.0, 10.0)
         self.q_home_deg = s.q_meas_deg.copy()
-        self.q_rl_target_rad = np.deg2rad(self.q_home_deg + self.q_sag_bias_deg)
+        q_init_deg = clip_arm_joints_deg(self.q_home_deg + self.q_sag_bias_deg)
+        self._q_rl_anchor_deg = q_init_deg.copy()
+        self.q_rl_target_rad = np.deg2rad(q_init_deg)
         self._run_frames = 0
         self._run_min_v = float(np.min(s.voltage_v))
         self._run_peak_ma = float(np.max(np.abs(s.current_ma)))
@@ -346,6 +370,16 @@ class BalanceHarnessFSM:
         self._cur_run_id = None
         return summary
 
+    def _ball_in_blade_bounds(self, u_mm: float, w_mm: float, dist_mm: float, *, margin_mm: float = 6.0) -> bool:
+        """True iff (u_mm, w_mm) lies inside the true CN-2 red-rubber contour (plus lower shoulders).
+
+        Respects explicit tight `max_ball_dist_mm < 80.0` overrides while letting default >= 80 mm
+        follow the exact CN-2 polygon contour (including near-handle rounded shoulders up to r~91 mm).
+        """
+        if self.cfg.max_ball_dist_mm < 80.0 and dist_mm > self.cfg.max_ball_dist_mm:
+            return False
+        return point_on_cn2_blade_mm(u_mm, w_mm, margin_mm=margin_mm) or dist_mm <= min(self.cfg.max_ball_dist_mm, 74.0)
+
     # ---- 30 Hz Deterministic Tick ----
 
     def step(self, s: StepInput, wall_s: float) -> StepOutput:
@@ -354,18 +388,23 @@ class BalanceHarnessFSM:
         self._pending_run_end = None
         action_rl = np.zeros(5, dtype=np.float64)
 
+        # Helper to lock HOLD without gravity-sag dip or losing gripper clamping bite!
+        q_hold_ref = np.asarray(s.q_cmd_prev_deg, dtype=np.float64)
+        grip_prev = float(s.grip_cmd_prev_pct) if s.grip_cmd_prev_pct is not None else float(self.grip_hold_pct)
+        grip_hold_ref = min(float(s.grip_meas_pct), grip_prev)
+
         # Global thermal / hard brownout watchdog while torque is enabled
         max_temp = float(np.max(s.temp_c))
         min_volt = float(np.min(s.voltage_v))
         if self.mode in (HarnessMode.RL_ARMED, HarnessMode.RL_ACTIVE):
             if max_temp >= self.cfg.temp_stop_c:
                 reason = f"Thermal stop: {max_temp:.1f} C >= {self.cfg.temp_stop_c:.1f} C"
-                self.enter_hold(s.q_meas_deg, s.grip_meas_pct, s.now_s, wall_s, reason=reason, outcome_if_rl="SAFETY_STOP")
+                self.enter_hold(q_hold_ref, grip_hold_ref, s.now_s, wall_s, reason=reason, outcome_if_rl="SAFETY_STOP")
                 run_ended = self._pending_run_end
                 self._pending_run_end = None
             elif min_volt > 0.5 and min_volt < self.cfg.volt_stop_v:
                 reason = f"5V brownout stop: {min_volt:.2f} V < {self.cfg.volt_stop_v:.2f} V"
-                self.enter_hold(s.q_meas_deg, s.grip_meas_pct, s.now_s, wall_s, reason=reason, outcome_if_rl="SAFETY_STOP")
+                self.enter_hold(q_hold_ref, grip_hold_ref, s.now_s, wall_s, reason=reason, outcome_if_rl="SAFETY_STOP")
                 run_ended = self._pending_run_end
                 self._pending_run_end = None
 
@@ -392,10 +431,11 @@ class BalanceHarnessFSM:
 
         if self.mode == HarnessMode.TELEOP:
             if s.leader_deg is not None:
-                l_tgt = np.asarray(s.leader_deg, dtype=np.float64)
+                l_tgt = np.asarray(s.leader_deg, dtype=np.float64).copy()
+                # STS3215 Position Mode [0..4095] cannot wrap across +-180 deg; clamp strictly inside seam.
+                l_tgt[4] = float(np.clip(l_tgt[4], -175.0, 175.0))
                 if self._teleop_catchup_active:
                     deltas = l_tgt - self._teleop_catchup_deg
-                    deltas[4] = ((deltas[4] + 180.0) % 360.0) - 180.0
                     peak = float(np.max(np.abs(deltas)))
                     max_step = max(0.2, float(self.cfg.teleop_soft_catchup_deg_per_tick))
                     if peak <= max(2.5, max_step):
@@ -410,8 +450,8 @@ class BalanceHarnessFSM:
             else:
                 q_tgt = self.q_hold_deg.copy()
             g_tgt = float(s.leader_grip_pct) if s.leader_grip_pct is not None else self.grip_hold_pct
-            self.q_hold_deg = s.q_meas_deg.copy()
-            self.grip_hold_pct = s.grip_meas_pct
+            self.q_hold_deg = q_hold_ref.copy()
+            self.grip_hold_pct = grip_hold_ref
             return StepOutput(
                 mode=self.mode,
                 torque_enabled=True,
@@ -465,12 +505,10 @@ class BalanceHarnessFSM:
             else:
                 # Calibrated! Bounce-tolerant leaky trigger: isolated 1-frame glare decays 1->0,
                 # while a real bouncing ball stays armed across brief 1-frame apex occlusions!
-                dist_mm = (
-                    float(np.hypot(s.ball_uv_norm[0], s.ball_uv_norm[1]) * BLADE_RADIUS_M * 1000.0)
-                    if s.ball_visible
-                    else 999.0
-                )
-                if s.ball_visible and s.blade_visible and dist_mm <= self.cfg.max_ball_dist_mm:
+                u_mm = float(s.ball_uv_norm[0]) * BLADE_RADIUS_M * 1000.0 if s.ball_visible else 999.0
+                w_mm = float(s.ball_uv_norm[1]) * BLADE_RADIUS_M * 1000.0 if s.ball_visible else 999.0
+                dist_mm = float(np.hypot(u_mm, w_mm)) if s.ball_visible else 999.0
+                if s.ball_visible and s.blade_visible and self._ball_in_blade_bounds(u_mm, w_mm, dist_mm, margin_mm=6.0):
                     self._arm_consec += 1
                     self._arm_recent_w.append(float(s.ball_uv_norm[1]))
                     if len(self._arm_recent_w) > 4:
@@ -481,23 +519,18 @@ class BalanceHarnessFSM:
                         self._arm_recent_w.clear()
                 if self._arm_consec >= self.cfg.arm_consec_frames:
                     run_started = self._begin_rl_active(s, wall_s)
-                    # Immediately return first active frame (hold target for 1 tick while policy primes)
-                    return StepOutput(
-                        mode=self.mode,
-                        torque_enabled=True,
-                        q_target_deg=np.rad2deg(self.q_rl_target_rad),
-                        grip_target_pct=self.grip_hold_pct,
-                        action_rl=action_rl,
-                        ball_obs_4d=self._last_ball_obs.copy(),
-                        dist_est_mm=self._last_dist_mm,
-                        balance_s=0.0,
+                    self._run_frames = 1
+                    # Compute & emit the first policy action immediately at f000 (removes 33 ms dead tick!)
+                    return self._compute_rl_policy_step(
+                        s=s,
+                        b_obs=self._last_ball_obs.copy(),
+                        bal_s=0.0,
                         armed_wait_s=armed_elapsed,
-                        sag_cal_progress=1.0,
-                        arm_consec_count=self._arm_consec,
-                        lost_consec_count=0,
-                        passed_10s_live=False,
+                        q_hold_ref=q_hold_ref,
+                        grip_hold_ref=grip_hold_ref,
+                        wall_s=wall_s,
                         run_started=run_started,
-                        event_msg=self._last_event,
+                        arm_consec_count=self._arm_consec,
                     )
             return StepOutput(
                 mode=self.mode,
@@ -538,8 +571,10 @@ class BalanceHarnessFSM:
                     p_use = self._last_vis_p_norm + dp * (max_jump / dn)
             self._last_vis_p_norm = p_use.copy()
             b_obs = self._fd.update(p_use, visible=True)
-            self._last_dist_mm = float(np.hypot(p_use[0], p_use[1]) * BLADE_RADIUS_M * 1000.0)
-            if self._last_dist_mm > self.cfg.max_ball_dist_mm:
+            u_mm_act = float(p_use[0]) * BLADE_RADIUS_M * 1000.0
+            w_mm_act = float(p_use[1]) * BLADE_RADIUS_M * 1000.0
+            self._last_dist_mm = float(np.hypot(u_mm_act, w_mm_act))
+            if not self._ball_in_blade_bounds(u_mm_act, w_mm_act, self._last_dist_mm, margin_mm=6.0):
                 self._out_of_bounds_consec += 1
             else:
                 self._out_of_bounds_consec = 0
@@ -550,14 +585,25 @@ class BalanceHarnessFSM:
         self._last_ball_obs = b_obs
 
         # Check drop / boundary / milestone triggers -> IMMEDIATELY freeze in HOLD (no auto-restart!)
+        is_juggle = str(self.cfg.rl_task_mode).lower() == "juggle"
         drop_reason: str | None = None
         outcome = "DROP"
-        eff_lost_limit = (
-            max(int(self.cfg.lost_drop_frames), int(self.cfg.catch_lost_drop_frames))
-            if in_catch_window
-            else int(self.cfg.lost_drop_frames)
-        )
-        eff_oob_limit = 3 if in_catch_window else 1
+        if is_juggle:
+            # In Juggling mode, wrist camera goes blind above h >= 3.5 cm (~180-320 ms flight);
+            # grant 22-frame (0.73 s) blind-flight grace (and keep alive when optional Top camera tracks the ball!).
+            if str(self.cfg.juggle_sensor_mode).lower() == "wrist_top_fusion" and s.top_visible:
+                self._lost_consec = 0
+            eff_lost_limit = max(int(self.cfg.juggle_flight_grace_frames), int(self.cfg.catch_lost_drop_frames))
+            eff_oob_limit = 3
+            eff_max_s = float(self.cfg.max_juggle_s)
+        else:
+            eff_lost_limit = (
+                max(int(self.cfg.lost_drop_frames), int(self.cfg.catch_lost_drop_frames))
+                if in_catch_window
+                else int(self.cfg.lost_drop_frames)
+            )
+            eff_oob_limit = 3 if in_catch_window else 1
+            eff_max_s = float(self.cfg.max_rl_s)
         if self._lost_consec >= eff_lost_limit:
             drop_reason = f"Ball dropped/lost ({self._lost_consec} frames)"
         elif s.ball_visible and self._out_of_bounds_consec >= eff_oob_limit:
@@ -565,12 +611,12 @@ class BalanceHarnessFSM:
         elif self.cfg.auto_stop_at_10s and bal_s >= 10.0:
             drop_reason = "Reached 10.0 s PASS milestone (auto-stop enabled)"
             outcome = "PASS_10S"
-        elif bal_s >= self.cfg.max_rl_s:
-            drop_reason = f"Reached safety max duration ({self.cfg.max_rl_s:.0f} s)"
+        elif bal_s >= eff_max_s:
+            drop_reason = f"Reached safety max duration ({eff_max_s:.0f} s)"
             outcome = "PASS_10S"
 
         if drop_reason is not None:
-            self.enter_hold(s.q_meas_deg, s.grip_meas_pct, s.now_s, wall_s, reason=drop_reason, outcome_if_rl=outcome)
+            self.enter_hold(q_hold_ref, grip_hold_ref, s.now_s, wall_s, reason=drop_reason, outcome_if_rl=outcome)
             run_ended = self._pending_run_end
             self._pending_run_end = None
             return StepOutput(
@@ -591,21 +637,89 @@ class BalanceHarnessFSM:
                 event_msg=self._last_event,
             )
 
+        return self._compute_rl_policy_step(
+            s=s,
+            b_obs=b_obs,
+            bal_s=bal_s,
+            armed_wait_s=0.0,
+            q_hold_ref=q_hold_ref,
+            grip_hold_ref=grip_hold_ref,
+            wall_s=wall_s,
+            run_started=run_started,
+            arm_consec_count=0,
+        )
+
+    def _compute_rl_policy_step(
+        self,
+        *,
+        s: StepInput,
+        b_obs: np.ndarray,
+        bal_s: float,
+        armed_wait_s: float,
+        q_hold_ref: np.ndarray,
+        grip_hold_ref: float,
+        wall_s: float,
+        run_started: int | None = None,
+        arm_consec_count: int = 0,
+    ) -> StepOutput:
+        """Run 34-D PPO inference, clamp ALL 5 arm joints to calibrated stops, and enforce per-joint deviation bounds."""
         # Build exact 34-D observation matching rl_v2/env_cn2.py controller_obs():
         # [ball(4), (q - q_home)/0.2 (5), qd * 0.1 (5), act_hist(20)]
         q_off_rad = np.deg2rad(s.q_meas_deg - self.q_home_deg) / 0.2
         qd_rad = np.deg2rad(s.qd_meas_deg_s) * 0.1
         obs_34 = np.concatenate([b_obs, q_off_rad, qd_rad, self._hist.ravel()]).astype(np.float32)
 
-        a = np.clip(np.asarray(self.policy_fn(obs_34), dtype=np.float64), -1.0, 1.0)
-        q_next_rad = self.q_rl_target_rad + a * self.cfg.action_scale_rad
-        q_next_deg = np.rad2deg(q_next_rad)
+        if str(self.cfg.rl_task_mode).lower() == "juggle" and self.juggle_supervisor is not None:
+            j_res = self.juggle_supervisor.compute_action(
+                obs_34=obs_34,
+                b_obs_4d=b_obs,
+                ball_visible=bool(s.ball_visible and s.blade_visible),
+                dist_mm=float(self._last_dist_mm),
+                dt_s=float(s.dt_s),
+                q_meas_deg=s.q_meas_deg,
+                qd_meas_deg_s=s.qd_meas_deg_s,
+                q_home_deg=self.q_home_deg,
+                q_target_deg=np.rad2deg(self.q_rl_target_rad),
+                top_uv_norm=s.top_uv_norm,
+                top_h_cm=float(s.top_h_cm),
+                top_visible=bool(s.top_visible),
+            )
+            a = np.clip(np.asarray(j_res.action_5, dtype=np.float64), -1.0, 1.0)
+            a_hist_bal = (
+                np.clip(np.asarray(j_res.bal_action_5, dtype=np.float64), -1.0, 1.0)
+                if j_res.bal_action_5 is not None
+                else a
+            )
+            act_scale = float(j_res.action_scale_rad)
+        else:
+            a = np.clip(np.asarray(self.policy_fn(obs_34), dtype=np.float64), -1.0, 1.0)
+            a_hist_bal = a
+            act_scale = float(self.cfg.action_scale_rad)
+        q_next_rad = self.q_rl_target_rad + a * act_scale
+        # Clip ALL 5 arm joints BEFORE storing q_rl_target_rad so hard-stop contact NEVER causes integrator windup!
+        q_next_deg = clip_arm_joints_deg(np.rad2deg(q_next_rad))
 
-        # Enforce max_dev_deg guardrail around q_home_deg + sag_bias
-        dev_deg = np.abs(q_next_deg - (self.q_home_deg + self.q_sag_bias_deg))
-        if float(np.max(dev_deg)) > self.cfg.max_dev_deg:
-            reason = f"Joint deviation {np.max(dev_deg):.1f} deg > {self.cfg.max_dev_deg:.0f} deg"
-            self.enter_hold(s.q_meas_deg, s.grip_meas_pct, s.now_s, wall_s, reason=reason, outcome_if_rl="DEV_LIMIT")
+        # Per-joint deviation guardrail around clamped anchor: shoulder_pan allows wider horizontal recovery (60 deg),
+        # while gravity-bearing / wrist joints remain strictly capped by max_dev_deg (35 deg).
+        dev_deg = np.abs(q_next_deg - self._q_rl_anchor_deg)
+        dev_limits = np.array(
+            [
+                float(self.cfg.max_pan_dev_deg),
+                float(self.cfg.max_dev_deg),
+                float(self.cfg.max_dev_deg),
+                float(self.cfg.max_dev_deg),
+                float(self.cfg.max_dev_deg),
+            ],
+            dtype=np.float64,
+        )
+        ratios = dev_deg / np.maximum(1e-6, dev_limits)
+        worst_j = int(np.argmax(ratios))
+        if float(dev_deg[worst_j]) > float(dev_limits[worst_j]):
+            reason = (
+                f"Joint deviation {ARM_JOINT_LABELS_ZH[worst_j]} "
+                f"{dev_deg[worst_j]:.1f} deg > {dev_limits[worst_j]:.0f} deg"
+            )
+            self.enter_hold(q_hold_ref, grip_hold_ref, s.now_s, wall_s, reason=reason, outcome_if_rl="DEV_LIMIT")
             run_ended = self._pending_run_end
             self._pending_run_end = None
             return StepOutput(
@@ -613,24 +727,23 @@ class BalanceHarnessFSM:
                 torque_enabled=True,
                 q_target_deg=self.q_hold_deg.copy(),
                 grip_target_pct=self.grip_hold_pct,
-                action_rl=action_rl,
+                action_rl=np.zeros(5, dtype=np.float64),
                 ball_obs_4d=b_obs,
                 dist_est_mm=self._last_dist_mm,
                 balance_s=bal_s,
-                armed_wait_s=0.0,
+                armed_wait_s=armed_wait_s,
                 sag_cal_progress=1.0,
                 arm_consec_count=0,
                 lost_consec_count=self._lost_consec,
                 passed_10s_live=bal_s >= 10.0,
+                run_started=run_started,
                 run_ended=run_ended,
                 event_msg=self._last_event,
             )
 
-        # Software wrist_flex soft stop [-90, +85] deg matching env_cn2.py & gripper_guard.py
-        q_next_deg[3] = float(np.clip(q_next_deg[3], -90.0, 85.0))
         self.q_rl_target_rad = np.deg2rad(q_next_deg)
         self._hist = np.roll(self._hist, 1, axis=0)
-        self._hist[0] = a
+        self._hist[0] = a_hist_bal
 
         return StepOutput(
             mode=self.mode,
@@ -641,10 +754,11 @@ class BalanceHarnessFSM:
             ball_obs_4d=b_obs,
             dist_est_mm=self._last_dist_mm,
             balance_s=bal_s,
-            armed_wait_s=0.0,
+            armed_wait_s=armed_wait_s,
             sag_cal_progress=1.0,
-            arm_consec_count=0,
+            arm_consec_count=arm_consec_count,
             lost_consec_count=self._lost_consec,
             passed_10s_live=bal_s >= 10.0,
+            run_started=run_started,
             event_msg=self._last_event,
         )

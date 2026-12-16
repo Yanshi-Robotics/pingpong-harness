@@ -1,4 +1,4 @@
-# SO-101 · 5 V 乒乓球平衡 Sim2Real & RL 开源测试台（EP29–36）
+# SO-101 · 5 V 乒乓球平衡 Sim2Real & RL 开源测试台（EP24–32）
 
 <p align="left">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache-2.0" /></a>

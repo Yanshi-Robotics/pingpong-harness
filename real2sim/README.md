@@ -1,6 +1,6 @@
 # `real2sim/` · SO-101 + YINHE CN-2 CS Real2Sim 标定、电机保护与建模流水线
 
-本目录承接《一起手搓机器人》Season 1 Module 5（`EP29–EP36`）的 **Real2Sim 实物标定、四层电机保护与 MuJoCo 建模验证**，严守不修改 `../balance/MANIFEST.json` 锁定基线的原则。
+本目录承接《一起手搓机器人》Season 1 Module 5（`EP24–EP32`）的 **Real2Sim 实物标定、四层电机保护与 MuJoCo 建模验证**，严守不修改 `../balance/MANIFEST.json` 锁定基线的原则。
 
 ## 目录与脚本一览
 

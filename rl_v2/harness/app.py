@@ -25,7 +25,8 @@ from rl_v2.harness.config import (
     HarnessConfig,
     default_follower_port,
     default_leader_port,
-    resolve_default_weights_dir,
+    resolve_runtime_mapper_type,
+    resolve_runtime_weights_dir,
 )
 from rl_v2.harness.manager import HarnessSessionManager
 from rl_v2.harness.server import HarnessHTTPServer
@@ -43,11 +44,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="[real] Read-only check: NO torque enabled, NO motor writes")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8180)
-    p.add_argument("--weights-dir", type=Path, default=resolve_default_weights_dir())
+    p.add_argument(
+        "--weights-dir",
+        type=Path,
+        default=None,
+        help="Override weights directory (default: auto-prefer local V3 Quiet-5V if present, else bundled rl_v2/weights V2.1)",
+    )
     p.add_argument("--juggle-weights-dir", type=Path, default=None, help="Optional isolated directory containing controller_juggle_v1.pt")
-    p.add_argument("--mapper", choices=["poly2", "mlp", "cnn_v3"], default="poly2")
+    p.add_argument(
+        "--mapper",
+        choices=["auto", "poly2", "mlp", "cnn_v3"],
+        default="auto",
+        help="Vision mapper (default: auto -> cnn_v3 if vision_net_v3.pt is present locally, else poly2)",
+    )
     p.add_argument("--cnn-thresh", type=float, default=0.85, help="Ball detection probability threshold for VisionNet V3 (--mapper cnn_v3)")
-    p.add_argument("--prepare-method", choices=["manual", "teleop"], default="manual", help="Default Prepare Mode entry: manual (unpowered mounting) or teleop")
+    p.add_argument("--prepare-method", choices=["manual", "teleop"], default="teleop", help="Default Prepare Mode entry: teleop (Leader-assisted, default) or legacy manual")
     p.add_argument("--rl-task", choices=["balance", "juggle"], default="balance", help="Default RL Mode task: balance (V3) or juggle (5-15 cm)")
     p.add_argument("--session-dir", type=Path, default=None, help="Custom output directory for runs")
     p.add_argument("--auto-stop-10s", action="store_true", help="Automatically return to HOLD upon hitting 10.0 s")
@@ -76,14 +87,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     a = build_arg_parser().parse_args(argv)
+    resolved_weights_dir = resolve_runtime_weights_dir(a.weights_dir)
+    resolved_mapper = resolve_runtime_mapper_type(a.mapper, weights_dir=resolved_weights_dir)
     cfg = HarnessConfig(
         mode=a.mode,
         dry_run=bool(a.dry_run),
         host=a.host,
         port=int(a.port),
-        weights_dir=a.weights_dir,
+        weights_dir=resolved_weights_dir,
         juggle_weights_dir=a.juggle_weights_dir,
-        mapper_type=a.mapper,
+        mapper_type=resolved_mapper,
         cnn_ball_thresh=float(a.cnn_thresh),
         prepare_method=str(a.prepare_method),
         rl_task_mode=str(a.rl_task),

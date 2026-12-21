@@ -17,8 +17,8 @@ Open-source **Real2Sim calibration (`real2sim/`) + grasp-robust PPO & monocular 
 > **Evidence-Layer Transparency**:
 > - **Real2Sim hardware calibration (`real2sim/` + `reports/real2sim_v2/`)**: Measured `118.0 g` paddle (`L_com = 138.0 mm`), 5 × 30 Hz calibrated teleop datasets (`8,406` frames, zero drops), 5V STS3215 SysID holdout **`0.517°` RMSE** (`3.46×` better than upstream `1.789°`), pinhole wrist-camera alignment **`IoU = 0.8965`**, and `0.21%` empty-blade glare false positive rate on 882 real video frames.
 > - **Offline RL training & closed-loop blind eval (`rl_v2/` + `reports/rl_v2/`)**: **V2.1 Unified Put-Down + Low-Drop Bounce-Damping PPO** warm-started from 30.72M-step V2 weights and fine-tuned on Colab L4 ([HuggingFace Hub](https://huggingface.co/yanshi-robotics/so101-ppo-cn2-direct-grasp-v2-20261203)) with physically passive ping-pong restitution (`e ∈ [0, 0.78]`), monocular parallax DR, and bounce-parallax-safe `FdVelV2`. Preserves exact **`92.0%` (`184/200`)** on the canonical V2 put-down vision benchmark (`DR=0.5`, `Poly2`), reaches **`91.5%`** on real-bounce put-down (`e≈0.60`), **`79.5%`** on `15–60 mm` low vertical drops (`e≈0.70`, mean peak bounce `3.5 mm`), **`74.5%`** on `15–100 mm` wide drops with `MLP EstimatorV2`, and lifts the 24-case interactive real-bounce workbench (`3–100 mm`, `e≈0.68`, `lat=2`) from `33.3% (8/24)` to **`79.2% (19/24)`** (`12/12 = 100%` across `3–100 mm` level drops, `100%` final-3s settled, zero juggling).
-> - **Interactive Test Harness (`rl_v2/harness/`)**: Verified with full automated unit/integration tests and browser end-to-end QA (`STANDBY` default landing, read-only system preflight, disconnect-first mode lock, 5-gate single-source-of-truth `RUN RL` admission, H.264 synchronized telemetry replay, bilingual `中文 / EN` UI v2).
-> - **Pending physical acceptance**: 20 independent physical 5V SO-101 drop-and-balance trials are to be executed manually by the operator using the real-robot workflow below.
+> - **Interactive Test Harness & Operational-Space Stack (`rl_v2/` · `v0.8.0`)**: Single-source-of-truth operational-space control contract (`BladeTaskCommand` / `BladeOperationalSpaceMapper` / 3-state `BiasConsistentBallEKF3State` + Smith Predictor with `< 1e-6` 300-step env-to-FSM parity), `960 Hz` (`condim=6`) rolling-contact MuJoCo physics (`e_sim ≈ 0.69–0.71 < 1.0`), 4-DOF `SE(3)` paddle-in-jaw geometry & `0.40 s` rolling-ball auto-leveler, locked V4L2 manual exposure + `/dev/v4l/by-path/` 3-camera (`wrist` / `top` / `side`) 3D triangulation & parallel H.264 recording, 5-phase operational-space juggling supervisor, and `132/132` passing automated unit/integration tests.
+> - **Pending physical acceptance**: Staged `v0.8.0` physical 5V SO-101 balance trials and 30 s hardware chirp/drop identification are to be executed manually by the operator using the real-robot workflow below.
 
 ---
 
@@ -68,48 +68,44 @@ so101-balance-harness
 
 Open **`http://127.0.0.1:8180/`** (zero-scroll `100dvh` studio workbench; click the top-right **`?`** button for the full usage guide, **`Poly2 / MLP`** & `10s auto-stop` settings, Run replay & CSV export, **`EN / 中文`** switch, and Light/Dark theme):
 
-1. **Step 1 · `Select Mode` (Standby with Studio Preview Thumbnails)**: Opens with zero serial ports, zero cameras, and zero MuJoCo threads. The left workspace displays pre-rendered studio preview thumbnails for MuJoCo 3D & Wrist Cam alongside the **Vision-Only Radar** and **5V Motor Telemetry Dashboard**; the right sidebar shows only `SIM` / `REAL` selection and read-only preflight.
-2. **Step 2 · `Prepare Mode` (Minimal 2-Action Flow: `Start Teleop` → `Prepare Complete`)**: Arm starts at `REST` and verifies prepare readiness (5V/temp, camera, leader). Click **`🕹️ Start Teleop`** (with built-in `≤ 36°/s` smooth soft-catchup — no alignment deadlock) to grasp and position the paddle, then explicitly click **`✅ Prepare Complete`** to lock your exact posture as `q_prepare` and enter **`RL Mode`** (in SIM without a physical leader, expand the virtual sliders drawer for quick positioning).
-3. **Step 3 · `RL Mode` (Strictly 2 Actions: `Start RL Mode` / `Cancel RL Mode`)**: Arm enters stationary (`HOLD`) with all pose edits locked:
-   - **`▶ Start RL Mode`**: Enables unified put-down & low-drop bounce-damping RL balancing. In **SIM**, drag the 40 mm physical ball token (or pick the live ball off the paddle/desk directly) into 3D space above the **MuJoCo 3D paddle** (scroll mouse wheel while dragging to adjust drop height `8–180 mm`, default `50 mm`, with a live vertical plumb-line) and release — MuJoCo gravity (`-9.81 m/s²`) and realistic ping-pong restitution (`e ≈ 0.65–0.70`) take over with zero teleportation (releasing outside the paddle lets the ball fall naturally onto the desk; the Vision Radar strictly displays live detector output, decoupled from MuJoCo ground truth). In **REAL**, the wrist viewport streams the live V4L2 camera while MuJoCo mirrors real joints (simulated drops disabled). When a ball is gently placed or dropped from low height (2 bounce-tolerant arming frames), 30 Hz RL damps the bounce into quiet centered equilibrium; when the ball leaves, the Run archives H.264 video + 4-channel SVG telemetry and the arm **smoothly cosine-ramps back to your saved Prepare pose** before re-arming.
-   - **`⏹ Cancel RL Mode`**: Immediately stops RL/return motion and holds stationary (`HOLD`, ignoring balls).
-4. **Persistent Bottom Safety Footer (Every Mode)**:
-   - **`🛑 Emergency Stop`** (`Space`): `<35 ms` immediate freeze (preserves `Torque OFF` if unpowered) with **Resume** or **Disconnect & Torque OFF**.
-   - **`⏹ Stop & Finish`**: **Return to REST** (3-waypoint anti-scrape smooth retract; keeps jaws closed in Manual/taped mode before unloading torque) or **Disconnect & Torque OFF** back to `Select Mode`.
+1. **Step 1 · `Select Mode` (Standby & Lightweight Preflight)**: Opens with zero serial ports, zero cameras, and zero MuJoCo threads. Selecting `SIM` or `REAL` runs read-only hardware preflight (Option A 5V median gating, independent `Dry-Run`, and Leader check for REAL); connecting enters Prepare unpowered (`Torque OFF`).
+2. **Step 2 · `Prepare` (Unified Leader Teleop → `Finish Preparation` Freeze)**: The topbar and orthogonal State Tree strip continuously expose **`paddle_grasp_state`** (`NO_PADDLE` / `GRASPING` / `GRASPED` / `GRASPED_OCCLUDED`) and **`policy_activation_state`** (`INACTIVE` / `PREPARING` / `ACTIVE`). Click **`🕹️ Prepare (Teleop)`** to grasp the bare wooden handle with the Leader arm (no tape required; `AdaptiveGripperGuard` safely holds `[7%, 55%]`; SIM without a physical leader falls back to virtual sliders + Quick Grasp), then click **`✅ Finish Preparation`** (zero heavy blockers — freezes immediately in `HOLD` so you can let go of the Leader arm) to enter **`RL Mode`**.
+3. **Step 3 · `RL Mode` (Lightweight 4-Item Check + Auto Move to Ready → `ACTIVE`)**: Enters stationary `HOLD` (`INACTIVE`) with an optional taped-handle checkbox and 1-click **`↩ Return to Prepare`** (keeps `HOLD` without dropping torque):
+   - **`▶ Start RL Mode`**: Runs a lightweight 4-item check (5V/temp OK, wrist cam live, `7% ≤ F6 ≤ 55%` non-empty jaws, red rubber visible). If not ready (e.g. empty closed claw `F6=1%` or occluded camera), stays safely in `HOLD` showing **`⏳ Policy Inactive — Preparing`** (`PREPARING`) with a clear reason and 1-click Return to Prepare. Once ready, stays in `PREPARING` while smoothly moving via `System0LiftToReadyPlanner` (`≤ 24°/s`, anti-scrape, frozen jaws) to the canonical Ready pose (preserving any manual `level_trim` or skipping if already within `6°`), completes `0.8 s` gravity sag calibration, and switches to **`🟢 Policy Active`** (`ACTIVE` / `RL_ARMED` / `RL_ACTIVE`).
+   - **`⏹ Cancel RL Mode`**: Preempts move-to-ready or active RL immediately and freezes in `HOLD` (`INACTIVE`).
+4. **Persistent Bottom Safety Footer & Zero-Crash Fault-Hold (Every Mode)**:
+   - **`🛑 Emergency Stop`** (`Space`): `<35 ms` immediate freeze with **Resume**, **Return to REST**, or **Disconnect & Torque OFF**.
+   - **`⏹ Stop & Finish`**: **Return to REST** (3-waypoint anti-scrape smooth retract; keeps jaws closed when optional tape checkbox is enabled) or **Disconnect & Torque OFF**.
+   - **Zero-Crash Fault-Hold**: Any runtime fault freezes in-place (`HOLD`) and raises an explicit warning modal with 1-click Return to REST instead of crashing or dropping torque.
 
-### Complete State Machine & Interaction Flow (`v0.4.0`)
+### Complete State Machine & Interaction Flow (`v0.8.0`)
 
-> **Core Power-On Safety Rule**: **`Manual` Prepare Mode is strictly unpowered (`Torque OFF`)**. Regardless of path (`Manual → Lock & Lift to Ready` or `Teleop → Start Teleop`), **every action that energizes servo torque must pass the live Pre-Power-On Gate** (6/6 bus health, 5V rail `> 4.4 V`, temperature `< 55 °C`, valid encoder bounds, non-E-Stop, plus wrist red-rubber alignment for Manual or Leader readiness for Teleop). Any failing item locks both the UI button and backend torque-enable calls.
+> **Core Safety & Usability Rule**: Connecting enters unpowered (`Torque OFF`), while **`paddle_grasp_state`** and **`policy_activation_state`** are tracked orthogonally in the State Tree. `Finish Preparation` never stalls on heavy visual/tilt walls, while `Start RL Mode` enforces the 4-item lightweight check (preventing empty-claw `F6=1%` false activation) and smoothly moves to the canonical Ready pose before activating RL.
 
 ```mermaid
 flowchart TD
-    S0["1. Select Mode: SIM Sandbox / REAL 5V Robot (connects unpowered Torque OFF)"] --> PSEL
+    S0["a-b. Select Mode: SIM / REAL (Option A Preflight PASS -> Torque OFF)<br/>State Tree: NO_PADDLE · Policy INACTIVE"] --> PREP
 
-    subgraph PREP["2. Prepare Mode (3 Entries · Default Unpowered)"]
-        PSEL["Choose Prepare Method"] --> PM["Manual (Default · Torque OFF): Mount/tape paddle with wrist alignment guide"]
-        PSEL --> PT["Teleop (Leader Arm): Unpowered until Start Teleop passes power-on gate"]
-        PSEL --> PV["VLA (Auto-Grasp · Coming Soon): Visible button placeholder, disabled"]
-
-        PM --> GATE1{"Pre-Power-On Gate: Bus / 5V / Temp / Encoders / Red Blade Visible"}
-        GATE1 -- "Any Fail" --> BLOCK1["Block Power-On: Button Disabled + Exact Blocker List"]
-        GATE1 -- "All PASS" --> LIFT["Lock & Lift to Ready: Zero-jump lock -> 3-waypoint anti-scrape lift to q_ready"]
-
-        PT --> GATE2{"Pre-Power-On Gate: Bus / 5V / Temp / Encoders / Leader Ready"}
-        GATE2 -- "Any Fail" --> BLOCK2["Block Power-On"]
-        GATE2 -- "All PASS" --> TEL["Start Teleop -> Prepare Complete: Soft-catchup grasp + smooth wrist leveling"]
+    subgraph PREP["c-d. Prepare (Unified Leader Teleop · Bare Handle Default)"]
+        PT["Prepare (Start Teleop): Soft-catchup <=36 deg/s grasp<br/>State Tree: GRASPING -> GRASPED (7%<=F6<=55% & blade visible)"]
+        PT --> FIN["Finish Preparation: Zero heavy blockers -> Immediate HOLD (release Leader)"]
     end
 
-    LIFT --> RSEL
-    TEL --> RSEL
+    FIN --> RSEL
 
-    subgraph RLM["3. RL Mode (Dual Strategy · Single Wrist Camera)"]
-        RSEL["Select RL Task Mode"] --> RB["RL Mode · Balance (Primary): V3 Quiet-5V Balance Policy · No Tape Required"]
-        RSEL --> RJ["RL Mode · Juggling (5-15 cm): Juggle V1 Balance-First Policy · Tape Required"]
-        RB --> RUN["Start RL Mode / Cancel RL Mode"]
-        RJ --> RUN
+    subgraph RLM["e. RL Mode (Lightweight 4-Item Check -> Auto Ready Pose -> Policy Active)"]
+        RSEL["RL Mode (HOLD · Policy INACTIVE)<br/>Balance (No Tape) / Juggle (Tape Req) · Return to Prepare"] --> CLICK["Click Start RL Mode"]
+        CLICK --> CHK{"Lightweight 4-Item Check<br/>5V/Temp · Wrist Cam · 7%<=F6<=55% · Blade Visible"}
+        CHK -- "Not Ready (e.g. Empty Claw 1%)" --> WAIT["Stay HOLD: Policy Inactive, Preparing (PREPARING)<br/>Show reason · 1-click Return to Prepare"]
+        WAIT -. "Auto-continue when ready" .-> MOVE
+        CHK -- "All Pass" --> MOVE["Policy Inactive, Preparing (PREPARING)<br/>Anti-scrape smooth move to Ready (<=24 deg/s, frozen jaws) -> 0.8s sag_cal"]
+        MOVE --> ACT["Policy Active (ACTIVE · RL_ARMED / RL_ACTIVE)<br/>30 Hz control on ball · auto-return to Ready when clear"]
+        ACT -- "Cancel RL Mode" --> RSEL
     end
 
-    RUN --> RET["Stop & End (System-0 Anti-Scrape Retract): Keeps jaws closed in Manual/taped mode -> Torque OFF on desk"]
+    WAIT -- "Return to Prepare (Keep HOLD)" --> PT
+    RSEL --> RET["f. Stop & End: E-Stop / Return to REST (anti-scrape) / Fault-Hold Modal"]
+    ACT --> RET
 ```
 
 ---
@@ -132,7 +128,7 @@ flowchart TD
    ```
 2. **Prepare calibration & cameras**:
    - Place LeRobot calibration JSONs under `calibration/{follower,leader}/so101-{follower,leader}.json` or `~/.cache/huggingface/lerobot/calibration/`.
-   - Copy `configs/cameras.example.json` to `configs/cameras.json` and bind your wrist camera (required) and optional top camera (prefer stable `/dev/v4l/by-id/*-video-index0` on Linux).
+   - Copy `configs/cameras.example.json` to `configs/cameras.json` and bind your wrist camera (required) plus optional top/side cameras for 3D triangulation and synchronized recording (prefer stable `/dev/v4l/by-path/*-video-index0` or `/dev/v4l/by-id/*-video-index0` on Linux).
 3. **Run Read-Only Preflight & Dry-Run First**:
    - Select **`REAL 5V Robot`** in Step 0 to run the 7-item read-only hardware check (6-servo bus voltage/temp, EEPROM anti-swap calibration verification, live V4L2 frames).
    - Always launch **`Dry-Run`** first (zero torque writes) and open **`🔬 Vision Diag`** to tune lighting, red rubber coverage, and glare before powering motors.
@@ -164,7 +160,7 @@ HF_ENDPOINT=https://hf-mirror.com so101-download-weights --force
 
 ```bash
 python3 scripts/check_oss_hygiene.py
-pytest -v real2sim/tests/test_gripper_guard.py rl_v2/tests/test_env_invariants.py rl_v2/tests/test_harness.py
+pytest -q real2sim/tests/ rl_v2/tests/
 ```
 
 - **License**: Original code and docs are licensed under **[Apache License 2.0](LICENSE)**. The frozen upstream baseline in [`balance/`](balance/LICENSE) retains its original **MIT License** and 50/50 SHA-256 integrity lock (`balance/MANIFEST.json`).

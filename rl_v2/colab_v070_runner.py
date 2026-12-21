@@ -274,10 +274,446 @@ def _eval_wide_grasp_balance_matrix(
     return report
 
 
+PRESET_CATALOG: dict[str, str] = {
+    "v070_multi_policy": "Full v0.7.0 multi-policy pipeline (Stages 1-7: Juggle V2 + Balance V4)",
+    "v5_smooth_sim2real": "V5 Smooth Sim2Real Balance PPO (split vis_delay 1-3 + act_delay 1-3 + action LPF + EMA qd + backlash DR + 2-DoF pure/residual + CAPS)",
+    "v6_operational_residual": "V6 Operational-Space 2-DoF Residual PPO (20-D EKF obs + 32-D privileged GT critic + MLP/128-D GRU + locked latency + 5V Back-EMF + frustum clip + Zone-Gated CAPS + 6-Gate FSM selector)",
+}
+
+
+def export_verified_best_checkpoint(
+    best_pt: Path,
+    dst_pt: Path,
+    *,
+    require_6gate: bool = False,
+) -> Path:
+    """Strictly export ONLY a verified `best.pt` into release weights (`last.pt` export is permanently banned!)."""
+    import torch
+
+    src = Path(best_pt)
+    if src.name == "last.pt":
+        raise ValueError(f"Release policy gate violation: exporting unverified 'last.pt' ({src}) is permanently forbidden!")
+    if not src.is_file():
+        raise FileNotFoundError(
+            f"Missing verified best checkpoint {src}; refusing to fall back to last.pt for release export!"
+        )
+    if require_6gate:
+        ck = torch.load(src, map_location="cpu", weights_only=True)
+        rep = ck.get("six_gate_report")
+        if not (isinstance(rep, dict) and rep.get("passed_all_6_gates") is True):
+            raise RuntimeError(f"Checkpoint {src} did not pass all 6 BalanceHarnessFSM gates: {rep}")
+    dst_pt.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst_pt)
+    return dst_pt
+
+
+def build_v6_operational_residual_config(
+    *,
+    v6_arch: str = "gru_v6",
+    iters: int = 1200,
+    steps_per_env: int = 128,
+    bptt_len: int = 16,
+    lr: float = 2.0e-4,
+    seed: int = 606,
+    hf_repo: str = DEFAULT_HF_REPO,
+) -> dict:
+    """Return the V6 Operational-Space 2-DoF Residual PPO + Privileged Critic + 6-Gate config (SOP v1.2.0)."""
+    arch = str(v6_arch).strip().lower()
+    if arch not in ("mlp_v6", "gru_v6"):
+        raise ValueError(f"Unsupported --v6-arch '{v6_arch}'; expected 'mlp_v6' or 'gru_v6'.")
+    ckpt_name = f"controller_balance_v6_{arch}.pt"
+    deploy_contract = {
+        "schema_version": 2,
+        "control_space": "wrist_2dof_residual",
+        "act_dim": 2,
+        "obs_dim": 20,
+        "action_lpf_alpha": 0.50,
+        "qd_ema_alpha": 0.30,
+        "residual_max_deg": 4.0,
+        "wrist_tilt_max_deg": 17.0,
+        "expected_servo_kp": 32,
+        "expected_servo_kd": 32,
+        "vis_lag_steps": 2,
+        "act_delay_steps": 3,
+        "nominal_fps": 30.0,
+    }
+    env_kwargs = {
+        "obs_mode": "controller",
+        "max_steps": 300,
+        "domain_rand": True,
+        "dr_scale": 0.70,
+        "control_space": "wrist_2dof_residual",
+        "residual_max_deg": 4.0,
+        "residual_gain": 1.0,
+        "min_latency": 2,
+        "max_latency": 4,
+        "vis_delay_range": [1, 3],
+        "lock_latency_dr": True,
+        "async_vis_hz_range": [12.0, 30.0],
+        "wrist_frustum_clip": True,
+        "uncalibrated_tilt_deg_range": [-6.5, 6.5],
+        "back_emf_omega_nl_rad_s": 4.4,
+        "blade_scale_dr_range": [0.88, 1.28],
+        "action_lpf_alpha": 0.50,
+        "qd_ema_alpha": 0.30,
+        "backlash_deg_range": [0.3, 0.8],
+        "ball_noise": 1.0,
+        "drop_prob": 0.25,
+        "drop_min_height_m": 0.008,
+        "drop_max_height_m": 0.060,
+        "v3_edge_sim2real": True,
+        "v3_quiet_5v": True,
+        "grasp_pitch_range_deg": [-8.0, 24.0],
+        "grasp_roll_range_deg": [-10.0, 10.0],
+        "mix_high_margin_ready": True,
+        "ready_pose_rand_deg": 10.0,
+        "home_penalty": 0.04,
+        "home_deadzone_deg": 10.0,
+        "light_model": True,
+    }
+    ppo_kwargs = {
+        "arch": arch,
+        "iters": int(iters),
+        "steps_per_env": int(steps_per_env),
+        "bptt_len": int(bptt_len),
+        "lr": float(lr),
+        "gamma": 0.99,
+        "lam": 0.95,
+        "reward_scale": 0.1,
+        "ent_coef": 0.0,
+        "caps_lambda_t": 1.2,
+        "caps_lambda_s": 2.0,
+        "caps_spatial_std": 0.02,
+        "calm_zone_gated": True,
+        "require_6gate": True,
+        "dr_start": 0.70,
+        "dr_max": 1.0,
+        "curriculum_steps": 1_500_000,
+        "val_every": 150,
+        "val_episodes": 24,
+        "seed": int(seed),
+    }
+    # SOP v1.2.0 neutral headless google-colab-cli lifecycle (zero private local paths!)
+    colab_sop_v120_commands = {
+        "provision": "colab new --gpu l4 --high-ram",
+        "upload_repo": "colab copy ./ /content/work/repo",
+        "launch_tmux": (
+            f"colab ssh -- \"tmux new-session -d -s v6_rl "
+            f"'cd /content/work/repo && python3 -m rl_v2.colab_v070_runner "
+            f"--preset v6_operational_residual --v6-arch {arch} --v6-iters {int(iters)} --hf-repo {hf_repo}'\""
+        ),
+        "teardown": "colab stop",
+    }
+    return {
+        "preset": "v6_operational_residual",
+        "v6_arch": arch,
+        "output_ckpt": ckpt_name,
+        "hf_repo": hf_repo,
+        "deploy_contract": deploy_contract,
+        "env_kwargs": env_kwargs,
+        "ppo_kwargs": ppo_kwargs,
+        "colab_sop_v120_commands": colab_sop_v120_commands,
+        "headless_colab_cmd": colab_sop_v120_commands["launch_tmux"],
+    }
+
+
+def build_v5_smooth_sim2real_config(
+    *,
+    v5_mode: str = "residual_2dof",
+    iters: int = 1200,
+    steps_per_env: int = 128,
+    lr: float = 2.0e-4,
+    seed: int = 505,
+    hf_repo: str = DEFAULT_HF_REPO,
+) -> dict:
+    """Return the exact V5 Smooth Sim2Real PPO training & env preset config (no GPU touched)."""
+    mode = str(v5_mode).strip().lower()
+    if mode not in ("pure_2dof", "residual_2dof"):
+        raise ValueError(f"Unsupported --v5-mode '{v5_mode}'; expected 'pure_2dof' or 'residual_2dof'.")
+    residual_scale = 0.05 if mode == "residual_2dof" else 0.0  # +-0.05 rad (~+-2.86 deg) residual over +-10 deg PD base
+    ckpt_name = f"controller_balance_v5_{mode}.pt"
+    env_kwargs = {
+        "obs_mode": "controller",
+        "max_steps": 300,
+        "domain_rand": True,
+        "dr_scale": 0.70,
+        "min_latency": 1,
+        "max_latency": 3,
+        "vis_delay_range": (1, 3),
+        "action_lpf_alpha": 0.45,
+        "qd_ema_alpha": 0.30,
+        "backlash_deg_range": (0.2, 0.7),
+        "wrist_2dof_mode": True,
+        "residual_pd_scale": residual_scale,
+        "wrist_tilt_max_deg": 10.0,
+        "act_hist": 4,
+        "ball_noise": 1.0,
+        "drop_prob": 0.15,
+        "drop_min_height_m": 0.008,
+        "drop_max_height_m": 0.030,
+        "v3_edge_sim2real": True,
+        "v3_quiet_5v": True,
+        "grasp_pitch_range_deg": (-8.0, 24.0),
+        "grasp_roll_range_deg": (-10.0, 10.0),
+        "mix_high_margin_ready": True,
+        "ready_pose_rand_deg": 10.0,
+        "home_penalty": 0.04,
+        "home_deadzone_deg": 10.0,
+        "light_model": True,
+    }
+    ppo_kwargs = {
+        "iters": int(iters),
+        "steps_per_env": int(steps_per_env),
+        "lr": float(lr),
+        "gamma": 0.99,
+        "lam": 0.95,
+        "reward_scale": 0.1,
+        "ent_coef": 0.0,
+        "caps_lambda_t": 1.0,
+        "caps_lambda_s": 2.0,
+        "caps_spatial_std": 0.02,
+        "dr_start": 0.70,
+        "dr_max": 1.0,
+        "curriculum_steps": 1_500_000,
+        "seed": int(seed),
+    }
+    colab_cmd = (
+        f"colab exec -- "
+        f"python3 -m rl_v2.colab_v070_runner --preset v5_smooth_sim2real --v5-mode {mode} "
+        f"--v5-iters {int(iters)} --hf-repo {hf_repo}"
+    )
+    return {
+        "preset": "v5_smooth_sim2real",
+        "v5_mode": mode,
+        "output_ckpt": ckpt_name,
+        "hf_repo": hf_repo,
+        "env_kwargs": env_kwargs,
+        "ppo_kwargs": ppo_kwargs,
+        "headless_colab_cmd": colab_cmd,
+    }
+
+
+def run_v5_smooth_sim2real_training(
+    cfg: dict,
+    *,
+    repo_dir: Path,
+    out_dir: Path,
+    weights_dir: Path,
+    workers: int,
+    envs_per_worker: int,
+) -> dict:
+    """Execute V5 Smooth Sim2Real PPO + CAPS training (called only on authorized Colab GPU runs)."""
+    sys.path.insert(0, str(repo_dir))
+    import numpy as np
+    import torch
+    from rl_v2.ppo_v2 import ActorCriticV2, compute_gae, ppo_update
+    from rl_v2.vec_env_v2 import VecCN2Env
+
+    ppo_cfg = cfg["ppo_kwargs"]
+    env_kw = dict(cfg["env_kwargs"])
+    torch.manual_seed(int(ppo_cfg["seed"]))
+    np.random.seed(int(ppo_cfg["seed"]))
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "v5_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    vec = VecCN2Env(workers, envs_per_worker, seed=int(ppo_cfg["seed"]) * 1000, **env_kw)
+    N, T = vec.n_envs, int(ppo_cfg["steps_per_env"])
+    ac = ActorCriticV2(obs_dim=vec.obs_dim, act_dim=vec.act_dim, hidden=256).to(dev)
+    opt = torch.optim.Adam(ac.parameters(), lr=float(ppo_cfg["lr"]), eps=1e-5)
+
+    obs = vec.reset()
+    total_steps = 0
+    iters = int(ppo_cfg["iters"])
+    dr_start, dr_max = float(ppo_cfg["dr_start"]), float(ppo_cfg["dr_max"])
+    cur_steps = max(1, int(ppo_cfg["curriculum_steps"]))
+    last_stats: dict[str, float] = {}
+    try:
+        for it in range(1, iters + 1):
+            lr_now = float(ppo_cfg["lr"]) * max(0.02, 1.0 - (it - 1) / max(1, iters))
+            for pg in opt.param_groups:
+                pg["lr"] = lr_now
+            dr_now = min(dr_max, dr_start + (dr_max - dr_start) * (total_steps / cur_steps))
+            vec.set_dr_scale(dr_now)
+
+            obs_b = np.zeros((T, N, vec.obs_dim), np.float32)
+            obs_next_b = np.zeros((T, N, vec.obs_dim), np.float32)
+            act_b = np.zeros((T, N, vec.act_dim), np.float32)
+            logp_b = np.zeros((T, N), np.float32)
+            val_b = np.zeros((T, N), np.float32)
+            rew_b = np.zeros((T, N), np.float32)
+            done_b = np.zeros((T, N), np.float32)
+            vnext_b = np.zeros((T, N), np.float32)
+            trunc_idx: list[tuple[int, int]] = []
+            trunc_obs: list[np.ndarray] = []
+
+            for t in range(T):
+                act, logp, val = ac.act(torch.as_tensor(obs, device=dev))
+                act_np = act.cpu().numpy()
+                nobs, rew, term, trunc, fobs, _ = vec.step(act_np)
+                obs_b[t] = obs
+                obs_next_b[t] = fobs
+                act_b[t] = act_np
+                logp_b[t] = logp.cpu().numpy()
+                val_b[t] = val.cpu().numpy()
+                rew_b[t] = rew * float(ppo_cfg["reward_scale"])
+                done_b[t] = (term | trunc).astype(np.float32)
+                for i in np.flatnonzero(trunc & ~term):
+                    trunc_idx.append((t, int(i)))
+                    trunc_obs.append(fobs[i])
+                obs = nobs
+            total_steps += T * N
+
+            with torch.no_grad():
+                v_all = ac.value(torch.as_tensor(np.concatenate([obs_b[1:], obs[None]], axis=0), device=dev)).cpu().numpy()
+                vnext_b[:] = np.where(done_b > 0, 0.0, v_all)
+                if trunc_obs:
+                    vf = ac.value(torch.as_tensor(np.stack(trunc_obs), device=dev)).cpu().numpy()
+                    for (t_i, e_i), v_i in zip(trunc_idx, vf):
+                        vnext_b[t_i, e_i] = v_i
+            adv, ret = compute_gae(rew_b, val_b, vnext_b, done_b, float(ppo_cfg["gamma"]), float(ppo_cfg["lam"]))
+
+            flat = lambda x: torch.as_tensor(x.reshape(T * N, *x.shape[2:]), device=dev)
+            batch = {
+                "obs": flat(obs_b),
+                "obs_next": flat(obs_next_b),
+                "done": flat(done_b),
+                "act": flat(act_b),
+                "logp": flat(logp_b),
+                "adv": flat(adv),
+                "ret": flat(ret),
+            }
+            last_stats = ppo_update(
+                ac,
+                opt,
+                batch,
+                ent_coef=float(ppo_cfg["ent_coef"]),
+                caps_lambda_t=float(ppo_cfg["caps_lambda_t"]),
+                caps_lambda_s=float(ppo_cfg["caps_lambda_s"]),
+                caps_spatial_std=float(ppo_cfg["caps_spatial_std"]),
+            )
+            if it % 100 == 0 or it == iters:
+                ckpt_obj = {
+                    "model": {k: v.cpu() for k, v in ac.state_dict().items()},
+                    "args": cfg,
+                    "iter": it,
+                    "steps": total_steps,
+                    "stats": last_stats,
+                }
+                torch.save(ckpt_obj, out_dir / "last.pt")
+                from rl_v2.train_ppo_v2 import eval_validation_seeds
+
+                val_m = eval_validation_seeds(ac, 18, env_kw, val_dr=dr_max)
+                ac.to(dev).train()
+                prev_best = -1.0
+                if (out_dir / "best.pt").is_file():
+                    prev_best = float(torch.load(out_dir / "best.pt", map_location="cpu", weights_only=True).get("best_val", -1.0))
+                if float(val_m["val_success"]) >= prev_best:
+                    ckpt_best = dict(ckpt_obj, best_val=float(val_m["val_success"]), val_metrics=val_m)
+                    torch.save(ckpt_best, out_dir / "best.pt")
+    finally:
+        vec.close()
+
+    dst_pt = weights_dir / cfg["output_ckpt"]
+    export_verified_best_checkpoint(out_dir / "best.pt", dst_pt, require_6gate=False)
+    return {"output_ckpt": str(dst_pt), "steps": total_steps, "last_stats": last_stats}
+
+
+def run_v6_operational_residual_training(
+    cfg: dict,
+    *,
+    repo_dir: Path,
+    out_root: Path,
+    weights_dir: Path,
+    workers: int,
+    envs_per_worker: int,
+) -> dict:
+    """Execute V6 Operational-Space Residual PPO + 6-Gate FSM checkpoint selection."""
+    ppo_cfg = cfg["ppo_kwargs"]
+    arch = str(cfg["v6_arch"])
+    run_name = f"balance_v6_{arch}"
+    out_dir = out_root / run_name
+    out_root.mkdir(parents=True, exist_ok=True)
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    (out_root / f"{run_name}_preset.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "rl_v2.train_ppo_v2",
+        "--name",
+        run_name,
+        "--out-root",
+        str(out_root),
+        "--control-space",
+        "wrist_2dof_residual",
+        "--arch",
+        arch,
+        "--bptt-len",
+        str(ppo_cfg["bptt_len"]),
+        "--residual-max-deg",
+        "4.0",
+        "--action-lpf-alpha",
+        "0.50",
+        "--qd-ema-alpha",
+        "0.30",
+        "--min-latency",
+        "2",
+        "--max-latency",
+        "4",
+        "--v3-edge-sim2real",
+        "--v3-quiet-5v",
+        "--wide-grasp",
+        "--mix-high-margin-ready",
+        "--caps-lambda-t",
+        str(ppo_cfg["caps_lambda_t"]),
+        "--caps-lambda-s",
+        str(ppo_cfg["caps_lambda_s"]),
+        "--calm-zone-caps",
+        "--require-6gate",
+        "--lr",
+        str(ppo_cfg["lr"]),
+        "--dr-start",
+        str(ppo_cfg["dr_start"]),
+        "--dr-max",
+        str(ppo_cfg["dr_max"]),
+        "--curriculum-steps",
+        str(ppo_cfg["curriculum_steps"]),
+        "--iters",
+        str(ppo_cfg["iters"]),
+        "--steps",
+        str(ppo_cfg["steps_per_env"]),
+        "--workers",
+        str(workers),
+        "--envs-per-worker",
+        str(envs_per_worker),
+        "--val-every",
+        str(ppo_cfg["val_every"]),
+        "--val-episodes",
+        str(ppo_cfg["val_episodes"]),
+        "--seed",
+        str(ppo_cfg["seed"]),
+    ]
+    env = dict(os.environ, PYTHONPATH=str(repo_dir))
+    run_cmd(cmd, cwd=repo_dir, env=env, timeout_s=7200)
+    dst_pt = weights_dir / cfg["output_ckpt"]
+    export_verified_best_checkpoint(out_dir / "best.pt", dst_pt, require_6gate=True)
+    return {"output_ckpt": str(dst_pt), "run_dir": str(out_dir), "arch": arch}
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Headless Colab v0.7.0 multi-policy trainer & evaluator.")
+    ap = argparse.ArgumentParser(description="Headless Colab v0.7.0 / V5 smooth-sim2real trainer & evaluator.")
+    ap.add_argument("--list", action="store_true", help="List available presets/stages and exit without running training")
+    ap.add_argument("--dry-run", action="store_true", help="Print resolved preset config & headless colab command and exit")
+    ap.add_argument("--preset", choices=sorted(PRESET_CATALOG.keys()), default="v070_multi_policy")
+    ap.add_argument("--v5-mode", choices=("pure_2dof", "residual_2dof"), default="residual_2dof")
+    ap.add_argument("--v5-iters", type=int, default=1200)
+    ap.add_argument("--v6-arch", choices=("mlp_v6", "gru_v6"), default="gru_v6")
+    ap.add_argument("--v6-iters", type=int, default=1200)
     ap.add_argument("--payload", type=Path, default=WORK_ROOT / "v070_payload.tar.gz")
-    ap.add_argument("--payload-sha256", required=True)
+    ap.add_argument("--payload-sha256", default="")
     ap.add_argument("--hf-repo", default=DEFAULT_HF_REPO)
     ap.add_argument("--gru-rounds", type=int, default=16)
     ap.add_argument("--tcn-rounds", type=int, default=16)
@@ -290,6 +726,76 @@ def main() -> int:
     ap.add_argument("--resume-hf", action="store_true", help="Auto-restore already-completed stage weights from HF Hub")
     ap.add_argument("--only-stages", default="", help="Optional comma-separated stage numbers to run, e.g. '3,4' or '5,6' or '7'")
     args = ap.parse_args()
+
+    if args.list:
+        print("Available Colab presets:")
+        for name, desc in PRESET_CATALOG.items():
+            print(f"  - {name:24s}: {desc}")
+        print("V5 modes (--preset v5_smooth_sim2real --v5-mode ...): pure_2dof | residual_2dof")
+        print("V6 archs (--preset v6_operational_residual --v6-arch ...): mlp_v6 | gru_v6")
+        return 0
+
+    if args.preset == "v6_operational_residual":
+        v6_cfg = build_v6_operational_residual_config(
+            v6_arch=args.v6_arch,
+            iters=args.v6_iters,
+            hf_repo=args.hf_repo,
+        )
+        if args.dry_run:
+            print(json.dumps(v6_cfg, indent=2))
+            return 0
+        cpu_count = os.cpu_count() or 8
+        workers, envs_per_worker = choose_parallelism(cpu_count)
+        repo_dir = REPO_DIR if (REPO_DIR / "rl_v2" / "env_cn2.py").is_file() else Path(__file__).resolve().parent.parent
+        out_root = OUT_ROOT / "ppo_balance_v6"
+        weights_dir = OUT_ROOT / "weights_v6"
+        res = run_v6_operational_residual_training(
+            v6_cfg,
+            repo_dir=repo_dir,
+            out_root=out_root,
+            weights_dir=weights_dir,
+            workers=workers,
+            envs_per_worker=envs_per_worker,
+        )
+        upload_stage_hf(f"training/balance_v6_{args.v6_arch}", out_root / f"balance_v6_{args.v6_arch}", args.hf_repo)
+        upload_stage_hf("weights_v6", weights_dir, args.hf_repo)
+        print(json.dumps(res, indent=2), flush=True)
+        return 0
+
+    if args.preset == "v5_smooth_sim2real":
+        v5_cfg = build_v5_smooth_sim2real_config(
+            v5_mode=args.v5_mode,
+            iters=args.v5_iters,
+            hf_repo=args.hf_repo,
+        )
+        if args.dry_run:
+            print(json.dumps(v5_cfg, indent=2))
+            return 0
+        cpu_count = os.cpu_count() or 8
+        workers, envs_per_worker = choose_parallelism(cpu_count)
+        repo_dir = REPO_DIR if (REPO_DIR / "rl_v2" / "env_cn2.py").is_file() else Path(__file__).resolve().parent.parent
+        out_dir = OUT_ROOT / f"ppo_balance_v5_{args.v5_mode}"
+        weights_dir = OUT_ROOT / "weights_v5"
+        res = run_v5_smooth_sim2real_training(
+            v5_cfg,
+            repo_dir=repo_dir,
+            out_dir=out_dir,
+            weights_dir=weights_dir,
+            workers=workers,
+            envs_per_worker=envs_per_worker,
+        )
+        upload_stage_hf(f"training/balance_v5_{args.v5_mode}", out_dir, args.hf_repo)
+        upload_stage_hf("weights_v5", weights_dir, args.hf_repo)
+        print(json.dumps(res, indent=2), flush=True)
+        return 0
+
+    if args.dry_run:
+        print(json.dumps({"preset": args.preset, "only_stages": args.only_stages or "1,2,3,4,5,6,7", "hf_repo": args.hf_repo}, indent=2))
+        return 0
+
+    if not args.payload_sha256:
+        ap.error("--payload-sha256 is required for non-dry-run v070_multi_policy execution.")
+
     only_stages = {int(x.strip()) for x in args.only_stages.split(",") if x.strip()} if args.only_stages else {1, 2, 3, 4, 5, 6, 7}
 
     t0 = time.time()
@@ -616,8 +1122,7 @@ def main() -> int:
                 cmd_wg.append("--resume")
             with PeriodicHFSync("training/balance_v4_widegrasp", bal_wg_dir, args.hf_repo, interval_s=300):
                 run_cmd(cmd_wg, cwd=REPO_DIR, env=env, timeout_s=3600)
-            src_wg = bal_wg_dir / "best.pt" if (bal_wg_dir / "best.pt").exists() else bal_wg_dir / "last.pt"
-            shutil.copy2(src_wg, weights_dir / "controller_balance_v4_widegrasp.pt")
+            src_wg = export_verified_best_checkpoint(bal_wg_dir / "best.pt", weights_dir / "controller_balance_v4_widegrasp.pt")
             ck = torch.load(src_wg, map_location="cpu", weights_only=True)
             status["metrics"]["balance_v4_widegrasp_val"] = ck.get("val_metrics", {"best_val": ck.get("best_val")})
             upload_stage_hf("training/balance_v4_widegrasp", bal_wg_dir, args.hf_repo)
@@ -664,8 +1169,7 @@ def main() -> int:
                 cmd_hm.append("--resume")
             with PeriodicHFSync("training/balance_v4_highmargin", bal_hm_dir, args.hf_repo, interval_s=300):
                 run_cmd(cmd_hm, cwd=REPO_DIR, env=env, timeout_s=3600)
-            src_hm = bal_hm_dir / "best.pt" if (bal_hm_dir / "best.pt").exists() else bal_hm_dir / "last.pt"
-            shutil.copy2(src_hm, weights_dir / "controller_balance_v4_highmargin.pt")
+            src_hm = export_verified_best_checkpoint(bal_hm_dir / "best.pt", weights_dir / "controller_balance_v4_highmargin.pt")
             ck = torch.load(src_hm, map_location="cpu", weights_only=True)
             status["metrics"]["balance_v4_highmargin_val"] = ck.get("val_metrics", {"best_val": ck.get("best_val")})
             upload_stage_hf("training/balance_v4_highmargin", bal_hm_dir, args.hf_repo)

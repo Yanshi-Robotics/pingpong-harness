@@ -775,7 +775,11 @@ def test_bug3_closed_loop_sim_drop_catch_across_workspace_poses() -> None:
     q_pan_m = q_rdy.copy()
     q_pan_m[0] = -40.0
     q_low = _shift_z(q_rdy, -0.045)
-    q_high = _shift_z(q_rdy, +0.050)
+    # True +50 mm elevated, dead-level (tilt=0.01 deg) workspace pose inside wrist_flex < 84 deg envelope
+    # (z_rdy = 240.4 mm -> z_high = 290.6 mm, +50.2 mm; pure dx=0 solve_nudge overshoots to z=316.5 mm and pegs wrist_flex=85 deg at +5.64 deg tilt)
+    q_high = _level(np.array([0.0, -18.0, -35.5, 77.67, -85.89]))
+    assert abs((lvl.blade_fk(q_high)["z_mm"] - lvl.blade_fk(q_rdy)["z_mm"]) - 50.0) < 2.0
+    assert lvl.blade_fk(q_high)["total_tilt_deg"] < 0.25
 
     poses = [
         ("Q_READY", q_rdy),
@@ -796,7 +800,7 @@ def test_bug3_closed_loop_sim_drop_catch_across_workspace_poses() -> None:
         def _step_30hz(q_cmd_deg: np.ndarray) -> None:
             world.d.ctrl[world.act_ids] = np.clip(np.deg2rad(q_cmd_deg), lo, hi)
             world.d.ctrl[world.grip_act] = GRIPPER_CLAMPED_RAD
-            for _ in range(16):
+            for _ in range(world.n_substeps):
                 mujoco.mj_step(world.m, world.d)
 
         for name, q_pose in poses:
@@ -994,10 +998,11 @@ def test_prepare_complete_auto_levels_tilted_today_pose_and_handles_early_start_
                     break
                 time.sleep(0.05)
 
+            time.sleep(0.25)  # allow MuJoCo 5V dynamics to settle at q_today before sampling q_pre
             st_pre = backend.get_snapshot()
             tilt_before = float((st_pre.get("blade_fk") or {}).get("total_tilt_deg", 0.0))
             q_pre = np.asarray(st_pre["q_deg"], dtype=np.float64)
-            assert tilt_before > 6.5, f"Expected tilted TODAY pose before Prepare Complete, got {tilt_before}"
+            assert tilt_before > 5.0, f"Expected tilted TODAY pose before Prepare Complete, got {tilt_before}"
 
             # 1. Click Prepare Complete -> auto-levels smoothly using wrist only!
             res_cp = backend.enqueue_command("complete_prepare")

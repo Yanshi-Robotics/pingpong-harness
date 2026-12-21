@@ -65,6 +65,78 @@ function renderWorkflowRail(stage) {
   s3.className = "wf-step" + (stage === "rl" ? " active-rl" : "");
 }
 
+function renderStateTree(s, isStandby) {
+  const topGrasp = document.getElementById("topGraspPill");
+  const stGrasp = document.getElementById("stGraspPill");
+  const stPolicy = document.getElementById("stPolicyPill");
+
+  const gState = isStandby ? "NO_PADDLE" : String(s.paddle_grasp_state || "NO_PADDLE");
+  const gMeta = {
+    GRASPED: { topCls: "badge-active", stCls: "ok", topTxt: "已抓握球拍", stTxt: "🟢 已抓握球拍" },
+    GRASPING: { topCls: "badge-teleop", stCls: "warn", topTxt: "主臂抓拍中", stTxt: "🟡 主臂抓拍中" },
+    GRASPED_OCCLUDED: { topCls: "badge-armed", stCls: "warn", topTxt: "已持拍·遮挡", stTxt: "🟠 已持拍·遮挡" },
+    NO_PADDLE: { topCls: "badge-idle", stCls: "", topTxt: "未持拍", stTxt: "⚪ 未持拍" },
+  }[gState] || { topCls: "badge-idle", stCls: "", topTxt: "未持拍", stTxt: "⚪ 未持拍" };
+
+  if (topGrasp) {
+    topGrasp.className = "badge " + gMeta.topCls;
+    topGrasp.innerHTML = `<span class="dot"></span>${escHtml(gMeta.topTxt)}`;
+  }
+  if (stGrasp) {
+    stGrasp.className = "mini-pill" + (gMeta.stCls ? " " + gMeta.stCls : "");
+    stGrasp.textContent = gMeta.stTxt;
+  }
+
+  const pState = isStandby ? "INACTIVE" : String(s.policy_activation_state || "INACTIVE");
+  const subLive = isStandby ? "paused" : String(s.rl_substate || (s.rl_policy_enabled ? "armed" : "paused"));
+  const pMeta =
+    subLive === "active"
+      ? { stCls: "ok", stTxt: "🟢 ACTIVE · 控球中" }
+      : subLive === "armed"
+        ? { stCls: "teal", stTxt: "🎯 ARMED · 待球就绪" }
+        : pState === "PREPARING"
+          ? { stCls: "warn", stTxt: "⏳ 准备移位中" }
+          : { stCls: "warn", stTxt: "⏸ HOLD · 未启动控球" };
+
+  if (stPolicy) {
+    stPolicy.className = "mini-pill" + (pMeta.stCls && !isStandby ? " " + pMeta.stCls : "");
+    stPolicy.textContent = isStandby ? "⚪ 策略未激活" : pMeta.stTxt;
+  }
+}
+
+function renderSafetyGatePills(s, isSim, gripEl, fovEl) {
+  if (gripEl) {
+    if (s.gripper_locked) {
+      gripEl.textContent = "🔒 GripperGuard 已锁固";
+      gripEl.className = "mini-pill ok";
+    } else if (s.paddle_grasp_state === "GRASPED" || s.paddle_grasp_state === "GRASPED_OCCLUDED") {
+      gripEl.textContent = "🔓 夹爪咬合未锁";
+      gripEl.className = "mini-pill warn";
+    } else {
+      gripEl.textContent = "⚪ 夹爪待抓拍";
+      gripEl.className = "mini-pill";
+    }
+  }
+  if (fovEl) {
+    const fovOk = s.optical_fov_ok !== false;
+    const scale = Number(s.blade_scale_ratio || 0);
+    const scaleTxt = scale > 0.05 ? ` ${scale.toFixed(2)}x` : "";
+    if (!fovOk || s.blade_top_clipped) {
+      fovEl.textContent = `✕ 视野异常${s.blade_top_clipped ? "·出画" : scaleTxt}`;
+      fovEl.className = "mini-pill bad";
+      fovEl.title = s.optical_fov_blocker || "拍面过近或远端出画，请回 Prepare 按木柄低位标线重握";
+    } else if (s.blade_visible || (isSim && s.sim_paddle_grasped)) {
+      fovEl.textContent = `✓ 光学视野合规${scaleTxt}`;
+      fovEl.className = "mini-pill ok";
+      fovEl.title = "腕摄红胶皮完整入画且尺度合规";
+    } else {
+      fovEl.textContent = "光学视野待检";
+      fovEl.className = "mini-pill";
+      fovEl.title = "";
+    }
+  }
+}
+
 function renderVisionOnlyRadar(s, isStandby) {
   const svg = document.getElementById("paddleStage");
   const grp = document.getElementById("radarBallGroup");
@@ -167,10 +239,11 @@ function renderMotorDashboard(s, isStandby) {
   gb.textContent = s.gripper_locked ? "F6 锁定" : "F6 自由";
   gb.className = "mini-pill " + (s.gripper_locked ? "ok" : "");
 
-  if (s.fk_frame === "blade" && s.blade_fk) {
+  const gState = String(s.paddle_grasp_state || "NO_PADDLE");
+  if (s.fk_frame === "blade" && s.blade_fk && (gState === "GRASPED" || gState === "GRASPED_OCCLUDED")) {
     const fk = s.blade_fk;
     const tilt = Number(fk.total_tilt_deg || 0);
-    fTag.textContent = "已持拍 · 拍面";
+    fTag.textContent = gState === "GRASPED_OCCLUDED" ? "已持拍·遮挡 · 拍面" : "已抓握球拍 · 拍面";
     fTag.className = "fk-tag blade";
     fXyz.textContent = `XYZ (${fk.x_mm}, ${fk.y_mm}, ${fk.z_mm})mm`;
     fAng.textContent = `P ${fk.pitch_deg >= 0 ? "+" : ""}${fk.pitch_deg}° · R ${fk.roll_deg >= 0 ? "+" : ""}${fk.roll_deg}°`;
@@ -178,17 +251,18 @@ function renderMotorDashboard(s, isStandby) {
     fp.className = "mini-pill " + (tilt <= 5.0 ? "ok" : "warn");
   } else {
     const gf = s.gripper_fk || { x_mm: 0, y_mm: 0, z_mm: 0, pitch_deg: 0, roll_deg: 0 };
-    fTag.textContent = "未持拍 · 夹爪";
+    fTag.textContent = gState === "GRASPING" ? "主臂抓拍中 · 夹爪" : "未持拍 · 夹爪";
     fTag.className = "fk-tag";
     fXyz.textContent = `XYZ (${gf.x_mm}, ${gf.y_mm}, ${gf.z_mm})mm`;
     fAng.textContent = `P ${gf.pitch_deg >= 0 ? "+" : ""}${gf.pitch_deg}° · R ${gf.roll_deg >= 0 ? "+" : ""}${gf.roll_deg}°`;
-    fp.textContent = "未持拍";
-    fp.className = "mini-pill";
+    fp.textContent = gState === "GRASPING" ? "抓拍中" : "未持拍";
+    fp.className = "mini-pill" + (gState === "GRASPING" ? " warn" : "");
   }
 
   const alerts = [];
   if (s.hw_health && s.hw_health.hw_fault) alerts.push(s.hw_health.fault_msg || "硬件通信故障");
   if (Array.isArray(s.safety_alerts) && s.safety_alerts.length) alerts.push(s.safety_alerts[0]);
+  if (s.gripper_voltage_warn) alerts.push(s.gripper_voltage_warn);
   else if (s.cooldown_warn) alerts.push("已通电 >4 分钟，建议散热");
   if (alertPill) {
     if (alerts.length) {
@@ -273,146 +347,139 @@ function renderPreparePanel(s, isSim) {
     }
   }
 
-  // E-stop banner
+  // E-stop & Fault-Hold banners
   const estopBanner = document.getElementById("estopBannerPrep");
   if (estopBanner) estopBanner.style.display = s.estop_active ? "flex" : "none";
-
-  // 0. 3-Entry Prepare Method Segmented Bar (Manual | Teleop | VLA[disabled])
-  const prepMethod = s.prepare_method || "manual";
-  const isManual = prepMethod === "manual";
-  const btnManualTab = document.getElementById("btnPrepManual");
-  const btnTeleopTab = document.getElementById("btnPrepTeleop");
-  const manualStack = document.getElementById("prepManualStack");
-  const teleopStack = document.getElementById("prepTeleopStack");
-  const busyMove = !!ret.active || !!lift.active;
-  if (btnManualTab) {
-    btnManualTab.classList.toggle("active", isManual);
-    btnManualTab.disabled = busyMove;
+  const faultBannerPrep = document.getElementById("faultBannerPrep");
+  const faultBannerPrepMsg = document.getElementById("faultBannerPrepMsg");
+  const faPrep = s.fault_alert || {};
+  if (faultBannerPrep) {
+    faultBannerPrep.style.display = faPrep.active ? "flex" : "none";
+    if (faultBannerPrepMsg && faPrep.active) {
+      faultBannerPrepMsg.textContent = `⚠️ ${faPrep.title || "触发异常保护 · 已原地定住"}`;
+    }
   }
+
+  // 0. Unified Prepare Method Bar: Leader Teleop (Canonical) | VLA (Disabled Placeholder)
+  const btnTeleopTab = document.getElementById("btnPrepTeleop");
+  const busyMove = !!ret.active || !!lift.active;
   if (btnTeleopTab) {
-    btnTeleopTab.classList.toggle("active", !isManual);
+    btnTeleopTab.classList.add("active");
     btnTeleopTab.disabled = busyMove;
   }
-  if (manualStack) manualStack.style.display = isManual ? "flex" : "none";
-  if (teleopStack) teleopStack.style.display = isManual ? "none" : "flex";
 
-  // Update Prepare Mode status pill clearly indicating unpowered Torque OFF vs powered
+  // Update Prepare Mode status pill clearly indicating unpowered Torque OFF vs TELEOP vs HOLD
   const modePill = document.getElementById("prepModePill");
   if (modePill) {
     if (lift.active) {
       modePill.className = "badge badge-armed";
-      modePill.innerHTML = '<span class="dot"></span>抬升中';
+      modePill.innerHTML = '<span class="dot"></span>移位中';
+    } else if (s.mode === "TELEOP") {
+      modePill.className = "badge badge-teleop";
+      modePill.innerHTML = '<span class="dot"></span>主臂遥操中';
     } else if (!s.torque_enabled) {
       modePill.className = "badge badge-idle";
       modePill.innerHTML = '<span class="dot"></span>未上电 (OFF)';
     } else {
       modePill.className = "badge badge-hold";
-      modePill.innerHTML = `<span class="dot"></span>${s.mode || "HOLD"}`;
+      modePill.innerHTML = `<span class="dot"></span>${escHtml(s.mode || "HOLD")}`;
     }
   }
 
-  // 1. Universal Pre-Power-On & Prepare Readiness Check Card
+  // 1. Lightweight Pre-Power-On & Prepare Readiness Check Card
   const canPwr = !!s.can_power_on;
   const pwrChecks = Array.isArray(s.power_on_checks) ? s.power_on_checks : [];
   const pwrBlockers = Array.isArray(s.power_on_blockers) ? s.power_on_blockers : [];
-  const canPrep = isManual ? !!s.can_lock_and_lift : (!!s.can_prepare && (s.torque_enabled || canPwr));
-  const prepBlockers = isManual
-    ? (Array.isArray(s.lock_and_lift_blockers) ? s.lock_and_lift_blockers : pwrBlockers)
-    : (Array.isArray(s.prepare_blockers) ? s.prepare_blockers : []);
+  const canPrep = !!s.can_prepare && (s.torque_enabled || canPwr);
+  const prepBlockers = Array.isArray(s.prepare_blockers) && s.prepare_blockers.length
+    ? s.prepare_blockers
+    : pwrBlockers;
   const card = document.getElementById("prepCheckCard");
   const titleEl = document.getElementById("prepCanProceedLabel");
   const pillEl = document.getElementById("prepCanProceedPill");
   const hintEl = document.getElementById("prepCheckHint");
   const gatePills = document.getElementById("powerOnGatePills");
 
-  card.className = "prep-check-card " + (canPrep ? "ok" : "bad");
-  titleEl.textContent = canPrep
-    ? (s.torque_enabled ? "✓ 已安全上电 · 可以继续" : "✓ 上电前体检全部通过")
-    : "✕ 上电前检测未通过（禁止上电）";
-  pillEl.textContent = canPrep ? "PASS" : "禁上电";
-  pillEl.className = "mini-pill " + (canPrep ? "ok" : "bad");
+  if (card) card.className = "prep-check-card " + (canPrep ? "ok" : "bad");
+  if (titleEl) {
+    titleEl.textContent = canPrep
+      ? (s.torque_enabled ? "✓ 已上电 · 可遥操或点 Finish Preparation 定住" : "✓ 硬件与主臂就绪 · 可点击 Prepare")
+      : "✕ 上电前基础检测未通过";
+  }
+  if (pillEl) {
+    pillEl.textContent = canPrep ? "PASS" : "待排查";
+    pillEl.className = "mini-pill " + (canPrep ? "ok" : "bad");
+  }
 
   if (gatePills && pwrChecks.length > 0) {
     gatePills.innerHTML = pwrChecks
       .map(
         (c) =>
-          `<span class="mini-pill ${c.ok ? "ok" : "bad"}" title="${c.detail || ""}">${c.ok ? "✓" : "✕"} ${c.label}</span>`
+          `<span class="mini-pill ${c.ok ? "ok" : "bad"}" title="${escHtml(c.detail || "")}">${c.ok ? "✓" : "✕"} ${escHtml(c.label)}</span>`
       )
       .join("");
   }
 
-  const grasped = !!s.paddle_grasped || (isSim && !!s.sim_paddle_grasped);
-  if (isManual) {
-    if (lift.active) {
-      hintEl.textContent = lift.msg || "正在平滑抬升至 Ready 位姿，请保持机械臂前方无障碍...";
-    } else if (!canPrep) {
-      hintEl.textContent = prepBlockers[0] || "上电前安全检测未通过，请排查红项后再上电";
+  const grasped = s.paddle_grasp_state === "GRASPED" || (isSim && !!s.sim_paddle_grasped);
+  renderSafetyGatePills(
+    s,
+    isSim,
+    document.getElementById("prepGripGuardPill"),
+    document.getElementById("prepOptFovPill")
+  );
+  if (hintEl) {
+    if (!canPrep) {
+      hintEl.textContent = prepBlockers[0] || "硬件/供电/主臂条件未满足";
+    } else if (!s.prepare_started) {
+      hintEl.textContent = "点击下方「Prepare（主臂遥操）」，用主臂操作从臂夹稳裸柄球拍（免胶带）。";
+    } else if (grasped) {
+      hintEl.textContent = "🟢 已抓握球拍！随时点击「Finish Preparation」立即原地定住 HOLD，即可松开主臂。";
     } else {
-      hintEl.textContent = "✨ 上电体检全通过！确认球拍已稳固装入夹爪后，点击「Lock & Lift to Ready」自动抬平。";
+      hintEl.textContent = "🟡 主臂抓拍中：夹稳球拍（F6 约 12%–38%）后点「Finish Preparation」定住（不卡重检测，可随时定住）。";
     }
-  } else if (!canPrep) {
-    hintEl.textContent = prepBlockers[0] || "硬件/供电/主臂条件未满足";
-  } else if (!s.prepare_started) {
-    hintEl.textContent = "上电体检通过！点击下方「Start Teleop」上电并遥操抓拍摆姿。";
-  } else if (s.can_complete_prepare) {
-    hintEl.textContent = "✨ 已持拍且红胶皮入镜，摆好姿态后点击「Prepare Complete」即可进入 RL Mode！";
-  } else {
-    hintEl.textContent = "正在遥操 Prepare 中：请抓起球拍并抬至红胶皮入镜。";
   }
 
-  // Manual Lock & Lift Button
-  const btnLift = document.getElementById("btnLockLiftReady");
-  const manualHint = document.getElementById("prepManualHint");
-  if (btnLift) {
-    btnLift.disabled = !s.can_lock_and_lift || !!lift.active;
-    btnLift.title = s.can_lock_and_lift ? "零跳变上电锁稳并平滑抬升至水平 Ready 位姿" : prepBlockers.join("；");
-  }
-  if (manualHint) {
-    manualHint.textContent = lift.active
-      ? "正在防刮桌慢速抬平（≤24°/s），随时可按底部「紧急停止」中止。"
-      : s.can_lock_and_lift
-      ? "点击后先零跳变上电锁稳，再自动防刮桌慢速抬升至水平 Ready 位姿并进入 RL Mode。"
-      : (prepBlockers[0] || "必须全部通过上电前安全检测才能上电抬平。");
-  }
-
-  // Non-blocking Prepare posture advisory (blade tilt > 5 deg or gravity-bearing joint margin < 8 deg)
+  // Non-blocking Prepare posture & grip-scale advisory
   const prepWarn = document.getElementById("prepPostureWarn");
   if (prepWarn) {
     const pWarns = Array.isArray(s.posture_warnings) ? s.posture_warnings : [];
-    const tiltNow = s.blade_fk ? Number(s.blade_fk.total_tilt_deg || 0) : 0;
-    if (grasped && pWarns.length > 0) {
+    const gripWarnPrep = String(s.grip_scale_warning || "").trim();
+    if (gripWarnPrep) {
       prepWarn.style.display = "block";
-      const autoHint =
-        tiltNow > 5.0 && tiltNow <= 25.0
-          ? "（5°–25° 倾角在点 Prepare Complete 时将仅动腕部自动调平；若肩肘限位余量不足请先微调抬高）"
-          : "（不阻塞进入 RL；倾角 >25° 或关节近限位建议先微调）";
-      prepWarn.textContent = "⚠️ 姿态提示：" + pWarns.join("；") + autoHint;
+      prepWarn.textContent = "⚠️ " + gripWarnPrep;
+    } else if (grasped && pWarns.length > 0) {
+      prepWarn.style.display = "block";
+      prepWarn.textContent = "💡 姿态提示：" + pWarns.join("；") + "（不阻塞 Finish Preparation，点 Start RL Mode 时将自动防刮桌平滑移至规定位姿）。";
     } else {
       prepWarn.style.display = "none";
     }
   }
 
-  // 2. Primary 2-Button Prepare Actions: Start Teleop -> Prepare Complete
+  // 2. Primary 2-Button Prepare Actions: Prepare (Start Teleop) -> Finish Preparation (HOLD)
   const btnTeleop = document.getElementById("btnStartTeleop");
   const btnTeleopLbl = document.getElementById("btnStartTeleopLbl");
   const btnComplete = document.getElementById("btnPrepareComplete");
   const compHint = document.getElementById("prepCompleteHint");
 
   const inTeleop = s.mode === "TELEOP";
-  btnTeleop.disabled = !s.can_teleop || inTeleop;
-  btnTeleop.classList.toggle("is-running", inTeleop);
+  if (btnTeleop) {
+    btnTeleop.disabled = !s.can_teleop || inTeleop;
+    btnTeleop.classList.toggle("is-running", inTeleop);
+  }
   if (btnTeleopLbl) {
-    btnTeleopLbl.textContent = inTeleop ? "Teleop 进行中..." : "Start Teleop";
+    btnTeleopLbl.textContent = inTeleop ? "主臂遥操进行中..." : "Prepare（主臂遥操）";
   }
 
   const canComp = !!s.can_complete_prepare;
   const compBlockers = Array.isArray(s.complete_prepare_blockers) ? s.complete_prepare_blockers : [];
-  btnComplete.disabled = !canComp;
-  btnComplete.title = canComp ? "锁定当前姿态并进入 RL Mode" : compBlockers.join("；");
+  if (btnComplete) {
+    btnComplete.disabled = !canComp;
+    btnComplete.title = canComp ? "立刻原地定住 HOLD 并进入 RL Mode" : compBlockers.join("；");
+  }
   if (compHint) {
     compHint.textContent = canComp
-      ? "点击「Prepare Complete」将自动平滑调平拍面（≤5°）并锁定进入 RL Mode。"
-      : compBlockers[0] || "请先点击 Start Teleop 完成持拍与摆姿。";
+      ? "点击「Finish Preparation」立刻原地定住（HOLD），可立即松开主臂并进入 RL Mode。"
+      : compBlockers[0] || "请先点击「Prepare（主臂遥操）」用主臂操作从臂做好准备。";
   }
 
   // 3. SIM-Only Grasp Hint & Collapsible Virtual Sliders Drawer
@@ -461,6 +528,15 @@ function renderPreparePanel(s, isSim) {
 function renderRlPanel(s, isSim) {
   const estopBanner = document.getElementById("estopBannerRl");
   if (estopBanner) estopBanner.style.display = s.estop_active ? "flex" : "none";
+  const faultBannerRl = document.getElementById("faultBannerRl");
+  const faultBannerRlMsg = document.getElementById("faultBannerRlMsg");
+  const faRl = s.fault_alert || {};
+  if (faultBannerRl) {
+    faultBannerRl.style.display = faRl.active ? "flex" : "none";
+    if (faultBannerRlMsg && faRl.active) {
+      faultBannerRlMsg.textContent = `⚠️ ${faRl.title || "触发异常保护 · 已原地定住"}`;
+    }
+  }
 
   const sub = s.rl_substate || (s.rl_policy_enabled ? "armed" : "paused");
   const pill = document.getElementById("rlSubstatePill");
@@ -478,6 +554,18 @@ function renderRlPanel(s, isSim) {
   const dockBallEl = document.getElementById("dockBall3d");
   const btnStart = document.getElementById("btnStartRlMode");
   const btnCancel = document.getElementById("btnCancelRlMode");
+  const holdBallBanner = document.getElementById("holdBallAlertBanner");
+
+  renderSafetyGatePills(
+    s,
+    isSim,
+    document.getElementById("rlGripGuardPill"),
+    document.getElementById("rlOptFovPill")
+  );
+  const showHoldBallAlert = !!s.hold_ball_alert && !s.rl_policy_enabled && !s.estop_active;
+  if (holdBallBanner) {
+    holdBallBanner.style.display = showHoldBallAlert ? "block" : "none";
+  }
 
   // Dual RL Task Mode (Balance vs Juggling)
   const taskMode = s.rl_task_mode || "balance";
@@ -506,7 +594,14 @@ function renderRlPanel(s, isSim) {
   if (chkTape) chkTape.checked = !!s.juggle_tape_confirmed;
   if (jugPhasePill) {
     jugPhasePill.textContent = jStatus.phase_zh || "先平衡定中";
-    jugPhasePill.className = "mini-pill " + (jStatus.phase === "juggle_tap" || jStatus.phase === "blind_flight" ? "ok" : "");
+    const jp = String(jStatus.phase || "");
+    const jpCls =
+      jp === "juggle_tap" || jp === "blind_flight" || jp === "pop_launch" || jp === "rhythm_juggle"
+        ? "ok"
+        : jp === "soft_catch" || jp === "balance_lock"
+          ? "teal"
+          : "";
+    jugPhasePill.className = "mini-pill" + (jpCls ? " " + jpCls : "");
   }
   if (jugWarn) {
     const jb = Array.isArray(s.juggle_blockers) ? s.juggle_blockers : [];
@@ -535,6 +630,13 @@ function renderRlPanel(s, isSim) {
   };
   const balBar = document.getElementById("rlBalancePolicyBar");
   if (balBar) balBar.style.display = isJuggle ? "none" : "flex";
+  const balOptTapeRow = document.getElementById("balOptTapeRow");
+  const chkOptTape = document.getElementById("chkOptionalTape");
+  if (balOptTapeRow) balOptTapeRow.style.display = isJuggle ? "none" : "flex";
+  if (chkOptTape) {
+    chkOptTape.checked = !!s.juggle_tape_confirmed;
+    chkOptTape.disabled = rlRunning || !!s.rl_policy_enabled;
+  }
   syncSelectOptions(document.getElementById("selBalancePolicy"), s.balance_policies || [], s.active_balance_policy || "");
   syncSelectOptions(document.getElementById("selJugglePolicy"), s.juggle_policies || [], s.active_juggle_policy || "");
 
@@ -567,23 +669,45 @@ function renderRlPanel(s, isSim) {
     }
   }
 
-  // v0.7.0: 5-DoF Level Trim, Bench Level Zero & Vision Center Zero Bar
+  // v0.7.0+: Collapsible Spatial Paddle Leveler (collapsed by default; auto-opens only when uncalibrated & tilt > 2.5 deg)
   const trimBox = document.getElementById("rlLevelTrimBox");
   if (trimBox) {
-    const showTrim = !!s.can_level_trim;
+    const canTrim = !!s.can_level_trim;
+    const showTrim = s.level_trim_visible !== undefined ? !!s.level_trim_visible : canTrim;
     trimBox.style.display = showTrim ? "block" : "none";
+    trimBox.classList.toggle("lt-locked", showTrim && !canTrim);
+    if (!trimBox.dataset.userToggled) {
+      const fkTilt = Number((s.blade_fk && s.blade_fk.total_tilt_deg) || 0);
+      trimBox.open = !s.bench_calib_loaded && fkTilt > 2.5;
+    }
+    trimBox
+      .querySelectorAll("[data-trim-axis], [data-trim-dp], [data-trim-dr], [data-trim-dz], #btnSaveLevelReady, #btnResetLevelReady")
+      .forEach((el) => {
+        el.disabled = !canTrim;
+      });
+    const btnSaveGo = document.getElementById("btnSaveAndStartRl");
+    const btnAutoRoll = document.getElementById("btnAutoLevelBallRoll");
+    if (btnSaveGo) btnSaveGo.disabled = !(canTrim && !rlRunning);
+    if (btnAutoRoll) btnAutoRoll.disabled = !(canTrim && !rlRunning);
     const calPill = document.getElementById("benchCalibPill");
     if (calPill) {
-      if (s.bench_calib_loaded) {
-        const gp = s.bench_calib && s.bench_calib.grasp_pitch_in_jaws_deg != null
-          ? ` ${Number(s.bench_calib.grasp_pitch_in_jaws_deg).toFixed(1)}°`
-          : "";
-        calPill.textContent = `✓ 已标定${gp}`;
+      if (s.mode === "RL_ACTIVE") {
+        calPill.textContent = "控球中已锁定";
+        calPill.className = "mini-pill warn";
+      } else if (s.bench_calib_loaded) {
+        calPill.textContent = "✓ 已存水平零位";
         calPill.className = "mini-pill ok";
       } else {
-        calPill.textContent = "未标定";
+        calPill.textContent = "未存零位";
         calPill.className = "mini-pill";
       }
+    }
+    const envEl = document.getElementById("levelTrimEnvHint");
+    const env = s.level_trim_envelope || {};
+    if (envEl && env.hint_zh) {
+      envEl.textContent = env.hint_zh;
+      envEl.className =
+        "lt-env-hint " + (env.status === "warn" ? "warn" : env.status === "locked" ? "locked" : "ok");
     }
     const vz = Array.isArray(s.vision_zero_offset_mm) ? s.vision_zero_offset_mm : [0, 0];
     const vzEl = document.getElementById("visZeroReadout");
@@ -610,38 +734,76 @@ function renderRlPanel(s, isSim) {
   if (realNote) realNote.style.display = isSim ? "none" : "block";
   if (dockBallEl) dockBallEl.classList.toggle("on-paddle", !!s.sim_has_ball);
 
-  // Strictly 2 RL Mode buttons driven directly by backend capabilities
-  if (btnStart) btnStart.disabled = !s.can_start_rl_mode;
+  // Primary RL buttons + 1-click Return to Prepare driven directly by backend capabilities
+  const startRlBlockers = Array.isArray(s.start_rl_mode_blockers) ? s.start_rl_mode_blockers : [];
+  const launchBlockers = Array.isArray(s.rl_launch_blockers) ? s.rl_launch_blockers : [];
+  const btnRetPrep = document.getElementById("btnReturnToPrepare");
+  if (btnStart) {
+    btnStart.disabled = !s.can_start_rl_mode;
+    btnStart.classList.toggle("btn-pulse-urgent", showHoldBallAlert && !!s.can_start_rl_mode);
+    btnStart.title = s.can_start_rl_mode
+      ? "执行轻量检测、平滑移至规定 Ready 位姿并激活 RL 策略"
+      : startRlBlockers.join("；");
+  }
   if (btnCancel) btnCancel.disabled = !s.can_cancel_rl_mode;
+  if (btnRetPrep) {
+    btnRetPrep.disabled = !s.can_return_to_prepare;
+  }
 
-  // Non-blocking advisory if Prepare pose tilt > 5 deg or joint margin < 8 deg
+  // Explicit RL blockers, launch readiness preview, grip scale warning, or gentle posture hints
   if (tiltWarn) {
     const pWarns = Array.isArray(s.posture_warnings) ? s.posture_warnings : [];
-    const tilt = s.blade_fk ? Number(s.blade_fk.total_tilt_deg || 0) : 0;
-    if (sub === "paused" && pWarns.length > 0) {
+    const gripWarn = String(s.grip_scale_warning || "").trim();
+    if (!s.can_start_rl_mode && !rlRunning && !s.rl_policy_enabled && startRlBlockers.length > 0) {
       tiltWarn.style.display = "block";
-      tiltWarn.textContent = `提示：${pWarns.join("；")}（如需重摆可点底部「停止并结束」）。`;
-    } else if (sub === "paused" && tilt > 5.0) {
+      tiltWarn.textContent = `⛔ 暂不可启动 RL：${startRlBlockers.join("；")}`;
+    } else if (gripWarn) {
       tiltWarn.style.display = "block";
-      tiltWarn.textContent = `提示：当前 Prepare 拍面倾角 ${tilt.toFixed(1)}°（偏斜时白球易滑落，如需重摆可点底部「停止并结束」）。`;
+      tiltWarn.textContent = `⚠️ ${gripWarn}`;
+    } else if (sub === "paused" && launchBlockers.length > 0) {
+      tiltWarn.style.display = "block";
+      tiltWarn.textContent = `💡 准备提示：${launchBlockers.join("；")}（点 Start RL Mode 将显示「策略未激活，准备中」，或点下方「↩ 返回 Prepare」用主臂调整）。`;
+    } else if (sub === "paused" && pWarns.length > 0) {
+      tiltWarn.style.display = "block";
+      tiltWarn.textContent = `💡 提示：${pWarns.join("；")}（点 Start RL Mode 时将自动防刮桌移至规定位姿）。`;
+    } else if (sub === "paused" && !isSim && !s.bench_calib_loaded) {
+      tiltWarn.style.display = "block";
+      tiltWarn.textContent = "💡 首次真机建议：可先用上方「📐 拍面水平微调」保存水平零位，或直接点「Start RL Mode」自动移至默认高裕度水平位。";
     } else {
       tiltWarn.style.display = "none";
     }
   }
 
   const subMeta = {
-    leveling_prepare: { cls: "badge-armed", txt: "腕部自动调平中" },
-    paused: { cls: "badge-hold", txt: "定住不动" },
-    sag_cal: { cls: "badge-armed", txt: "重力校准" },
-    armed: { cls: "badge-armed", txt: "待球就绪" },
-    active: { cls: "badge-active", txt: "RL 平衡中" },
-    returning_prepare: { cls: "badge-hold", txt: "恢复 Prepare 姿态" },
-    safety_locked: { cls: "badge-real", txt: "安全定住" },
-  }[sub] || { cls: "badge-hold", txt: s.mode };
+    leveling_prepare: { cls: "badge-armed", txt: "⏳ 准备中 · 腕部调平" },
+    paused: { cls: "badge-hold", txt: "⏸ HOLD · 未启动控球" },
+    preparing_wait: { cls: "badge-armed", txt: "⏳ 准备中 · 待条件就绪" },
+    moving_to_ready: { cls: "badge-armed", txt: "⏳ 准备中 · 移至 Ready" },
+    sag_cal: { cls: "badge-armed", txt: "⏳ 准备中 · 重力校准" },
+    armed: { cls: "badge-teal", txt: "🎯 ARMED · 待球就绪" },
+    active: { cls: "badge-active", txt: "🟢 ACTIVE · 控球中" },
+    returning_prepare: { cls: "badge-teal", txt: "🎯 ARMED · 归位待球" },
+    safety_locked: { cls: "badge-real", txt: "🛑 安全定住" },
+  }[sub] || { cls: "badge-hold", txt: s.policy_activation_label_zh || s.mode };
+
+  const isPreparingSub =
+    sub === "preparing_wait" || sub === "moving_to_ready" || sub === "sag_cal" || sub === "leveling_prepare";
 
   pill.className = "badge " + (s.estop_active ? "badge-real" : subMeta.cls);
   pill.innerHTML = `<span class="dot"></span>${s.estop_active ? "E-STOP 定住" : subMeta.txt}`;
-  hero.className = "rl-hero" + (sub === "active" ? " active" : sub === "returning_prepare" || sub === "leveling_prepare" ? " cooldown" : "");
+  hero.className =
+    "rl-hero" +
+    (sub === "active"
+      ? " active"
+      : sub === "armed"
+        ? " armed"
+        : sub === "paused"
+          ? " hold-paused"
+          : isPreparingSub
+            ? " preparing"
+            : sub === "returning_prepare"
+              ? " cooldown"
+              : "");
   if (simDock) simDock.classList.toggle("pulse-ready", sub === "armed" && !s.estop_active);
 
   if (s.estop_active) {
@@ -649,53 +811,73 @@ function renderRlPanel(s, isSim) {
     barWrap.style.display = "none";
   } else if (sub === "leveling_prepare") {
     const pct = Math.round(Number(s.auto_level_progress || 0) * 100);
-    desc.textContent = "正在仅动腕部平滑调平拍面（≤20°/s），到位后自动定住（可随时急停中止）...";
+    desc.textContent = "⏳ 准备中：正在仅动腕部平滑调平拍面（≤20°/s）...";
     barWrap.style.display = "flex";
     barLbl.textContent = "腕部平滑调平";
     barVal.textContent = pct + "%";
     barFill.className = "prog-fill blue";
     barFill.style.width = pct + "%";
+  } else if (sub === "preparing_wait") {
+    const why = launchBlockers.length
+      ? launchBlockers.join("；")
+      : "等待持拍与腕部见红胶皮，条件满足将自动继续";
+    desc.textContent = `⏳ 准备中：${why}（可点下方「↩ 返回 Prepare」用主臂调整）。`;
+    barWrap.style.display = "none";
+  } else if (sub === "moving_to_ready") {
+    const lift = s.lift_state || {};
+    const pct = Math.round(Number(lift.progress || 0) * 100);
+    desc.textContent = `⏳ 准备中：${lift.msg || "轻量检测通过，正在防刮桌平滑移至规定 Ready 位姿..."}`;
+    barWrap.style.display = "flex";
+    barLbl.textContent = "自动移至规定位姿";
+    barVal.textContent = pct + "%";
+    barFill.className = "prog-fill blue";
+    barFill.style.width = pct + "%";
   } else if (sub === "paused") {
-    desc.textContent = "机械臂已定住不动（HOLD）。点击「Start RL Mode」启动策略：有球即动，无球恢复 Prepare 姿态。";
+    desc.textContent = showHoldBallAlert
+      ? "⏸ HOLD · 白球已在拍面但未激活控球！请立即点击下方「Start RL Mode」启动。"
+      : "⏸ HOLD · 未启动控球（点击下方 Start RL Mode 激活）";
     barWrap.style.display = "none";
   } else if (sub === "sag_cal") {
     const pct = Math.round(Number(s.sag_cal_progress || 0) * 100);
-    desc.textContent = "正在执行静态重力校准（请勿碰拍面）...";
+    desc.textContent = "⏳ 准备中：正在执行静态重力校准（请勿碰拍面），完成后自动转为「🎯 ARMED · 待球就绪」...";
     barWrap.style.display = "flex";
-    barLbl.textContent = "重力校准";
+    barLbl.textContent = "静态重力校准";
     barVal.textContent = pct + "%";
     barFill.className = "prog-fill blue";
     barFill.style.width = pct + "%";
   } else if (sub === "armed") {
     const c = Number(s.arm_consec_count || 0);
-    const tgt = Math.max(1, Number(s.arm_consec_target || 5));
-    desc.textContent = isSim
-      ? "✨ 策略已就绪！拖白球到左侧 3D 拍面即动，无球自动回 Prepare 姿态"
-      : "✨ 策略已就绪！轻放实体白球到拍面即动，无球自动回 Prepare 姿态";
+    const tgt = Math.max(1, Number(s.arm_consec_target || 2));
+    const armReason = String(s.arm_block_reason || "").trim();
+    const baseArmedTxt = isSim
+      ? "🎯 ARMED · 待球就绪（拖白球到左侧 3D 拍面即自动入拍控球）"
+      : "🎯 ARMED · 待球就绪（轻放实体白球上拍即自动入拍控球）";
+    desc.textContent = armReason ? `🎯 ARMED · 待球就绪 · ${armReason}` : baseArmedTxt;
     barWrap.style.display = "flex";
     barLbl.textContent = "视觉连续识别入拍";
     barVal.textContent = `${c}/${tgt} 帧`;
     barFill.className = "prog-fill emerald";
-    barFill.style.width = `${Math.round((c / tgt) * 100)}%`;
+    barFill.style.width = `${Math.min(100, Math.round((c / tgt) * 100))}%`;
   } else if (sub === "active") {
     const lc = Number(s.lost_consec_count || 0);
     const lt = Math.max(1, Number(s.lost_drop_target || 5));
-    desc.textContent = `⚡ 30 Hz RL 平衡中 · 视觉球距 ${Number(s.dist_mm || 0).toFixed(1)} mm`;
+    desc.textContent = `🟢 ACTIVE · 30 Hz 控球中 · 视觉球距 ${Number(s.dist_mm || 0).toFixed(1)} mm`;
     barWrap.style.display = "flex";
-    barLbl.textContent = "视觉追踪中（球离拍自动回 Prepare 姿态）";
+    barLbl.textContent = "视觉追踪中（球离拍自动归位保持待球）";
     barVal.textContent = lc > 0 ? `丢帧 ${lc}/${lt}` : "锁定中";
     barFill.className = "prog-fill " + (lc > 0 ? "amber" : "emerald");
     barFill.style.width = `${Math.max(10, Math.round(((lt - lc) / lt) * 100))}%`;
   } else if (sub === "returning_prepare") {
     const pct = Math.round(Number(s.rl_rearm_progress || 0) * 100);
-    desc.textContent = "↺ 拍面无球：正在平滑恢复至 Prepare 姿态并重新待球...";
+    desc.textContent = "↺ 拍面无球：正在平滑归位至规定位姿并保持「策略激活」...";
     barWrap.style.display = "flex";
-    barLbl.textContent = "恢复 Prepare 姿态";
+    barLbl.textContent = "恢复规定位姿";
     barVal.textContent = pct > 0 ? pct + "%" : "回位中";
     barFill.className = "prog-fill amber";
     barFill.style.width = `${Math.max(15, pct)}%`;
   } else {
-    desc.textContent = "⚠️ 触发温控/电压/视觉保护已安全定住，排查后可重新点「Start RL Mode」。";
+    const fTitle = faRl.active && faRl.title ? `（${faRl.title}）` : "";
+    desc.textContent = `⚠️ 触发异常/安全保护已原地定住${fTitle}，请点击警告框「回到 REST 位」收回，或排查后重试。`;
     barWrap.style.display = "none";
   }
 
@@ -734,8 +916,26 @@ export function renderState(s, { onEstopActivated } = {}) {
       topPill.className = "badge badge-real";
       topPill.innerHTML = '<span class="dot"></span>E-STOP 定住';
     } else if (stage === "rl") {
-      topPill.className = "badge " + (s.mode === "RL_ACTIVE" ? "badge-active" : s.rl_policy_enabled ? "badge-armed" : "badge-hold");
-      topPill.innerHTML = `<span class="dot"></span>${isSim ? "SIM" : "REAL"} · RL (${escHtml(s.mode)})`;
+      const pSt = String(s.policy_activation_state || "INACTIVE");
+      const subTop = String(s.rl_substate || (s.rl_policy_enabled ? "armed" : "paused"));
+      const topRlCls =
+        subTop === "active"
+          ? "badge-active"
+          : subTop === "armed"
+            ? "badge-teal"
+            : pSt === "PREPARING"
+              ? "badge-armed"
+              : "badge-hold";
+      const topRlTxt =
+        subTop === "active"
+          ? "ACTIVE · 控球中"
+          : subTop === "armed"
+            ? "ARMED · 待球就绪"
+            : pSt === "PREPARING"
+              ? "准备移位中"
+              : "HOLD · 未启动";
+      topPill.className = "badge " + topRlCls;
+      topPill.innerHTML = `<span class="dot"></span>${isSim ? "SIM" : "REAL"} · ${escHtml(topRlTxt)}`;
     } else {
       topPill.className = "badge " + (isSim ? "badge-sim" : s.dry_run ? "badge-dry" : "badge-real");
       topPill.innerHTML = `<span class="dot"></span>${isSim ? "SIM" : s.dry_run ? "REAL DRY" : "REAL"} · PREPARE`;
@@ -760,23 +960,79 @@ export function renderState(s, { onEstopActivated } = {}) {
   if (bgReroll) bgReroll.style.display = isSim && s.sim_background === "random_dr" ? "inline-flex" : "none";
   const btnVD = document.getElementById("btnToggleVisionDiag");
   if (btnVD) btnVD.disabled = isStandby;
-  const btnTopPip = document.getElementById("btnToggleTopPip");
-  const topCamPip = document.getElementById("topCamPip");
-  const topPipStatus = document.getElementById("topPipStatus");
-  if (btnTopPip) {
-    btnTopPip.disabled = isStandby || !s.top_cam_available;
-    if (isStandby && topCamPip) {
-      topCamPip.style.display = "none";
-      btnTopPip.classList.remove("active");
+  // Collapsible 2-Camera Desktop Observation Column (Top + Side: pure observation & log recording, zero MJPEG when hidden)
+  const btnObsCams = document.getElementById("btnToggleObsCams");
+  const obsCamCol = document.getElementById("obsCamCol");
+  const vpRow = document.getElementById("viewportRow");
+  const imgTopObs = document.getElementById("imgTopObs");
+  const imgSideObs = document.getElementById("imgSideObs");
+  const topObsStatus = document.getElementById("topObsStatus");
+  const sideObsStatus = document.getElementById("sideObsStatus");
+  const topRecDot = document.getElementById("topRecDot");
+  const sideRecDot = document.getElementById("sideRecDot");
+
+  const topAvail = !isStandby && !!s.top_cam_available;
+  const sideAvail = !isStandby && !!s.side_cam_available;
+  const obsCount = (topAvail ? 1 : 0) + (sideAvail ? 1 : 0);
+  const isRecNow = !isStandby && s.mode === "RL_ACTIVE";
+
+  if (btnObsCams && obsCamCol) {
+    btnObsCams.disabled = isStandby || obsCount === 0;
+    if (isStandby || obsCount === 0) {
+      obsCamCol.style.display = "none";
+      if (isStandby) delete obsCamCol.dataset.userToggled;
+      if (vpRow) vpRow.classList.remove("has-obs");
+      btnObsCams.classList.remove("active");
+      if (imgTopObs) {
+        imgTopObs.dataset.streamActive = "0";
+        imgTopObs.removeAttribute("src");
+      }
+      if (imgSideObs) {
+        imgSideObs.dataset.streamActive = "0";
+        imgSideObs.removeAttribute("src");
+      }
+    } else {
+      // Auto-expand in REAL mode when desktop obs cameras are online unless user collapsed them
+      if (!isSim && !obsCamCol.dataset.userToggled) {
+        obsCamCol.style.display = "grid";
+      }
+      const shown = obsCamCol.style.display !== "none";
+      if (vpRow) vpRow.classList.toggle("has-obs", shown);
+      btnObsCams.classList.toggle("active", shown);
+      if (shown) {
+        const ts = Date.now();
+        if (imgTopObs) {
+          if (topAvail && imgTopObs.dataset.streamActive !== "1") {
+            imgTopObs.dataset.streamActive = "1";
+            imgTopObs.src = "/stream/top?t=" + ts;
+          } else if (!topAvail && imgTopObs.dataset.streamActive === "1") {
+            imgTopObs.dataset.streamActive = "0";
+            imgTopObs.removeAttribute("src");
+          }
+        }
+        if (imgSideObs) {
+          if (sideAvail && imgSideObs.dataset.streamActive !== "1") {
+            imgSideObs.dataset.streamActive = "1";
+            imgSideObs.src = "/stream/side?t=" + ts;
+          } else if (!sideAvail && imgSideObs.dataset.streamActive === "1") {
+            imgSideObs.dataset.streamActive = "0";
+            imgSideObs.removeAttribute("src");
+          }
+        }
+      }
     }
   }
-  if (topPipStatus) {
+  if (topObsStatus) {
     const tv2 = s.top_vision || {};
-    if (!s.top_cam_available) topPipStatus.textContent = "OFF";
-    else if (tv2.ball_found) topPipStatus.textContent = `BALL h≈${Number(tv2.est_height_cm || 0).toFixed(0)}cm`;
-    else if (tv2.blade_found) topPipStatus.textContent = tv2.calibrated ? "CAL OK" : "BLADE";
-    else topPipStatus.textContent = "LIVE";
+    if (!topAvail) topObsStatus.textContent = "OFF";
+    else if (tv2.ball_found) topObsStatus.textContent = `LIVE · h≈${Number(tv2.est_height_cm || 0).toFixed(0)}cm`;
+    else topObsStatus.textContent = "LIVE · OBS";
   }
+  if (sideObsStatus) {
+    sideObsStatus.textContent = sideAvail ? "LIVE · OBS" : "OFF";
+  }
+  if (topRecDot) topRecDot.style.display = isRecNow && topAvail ? "inline-flex" : "none";
+  if (sideRecDot) sideRecDot.style.display = isRecNow && sideAvail ? "inline-flex" : "none";
 
   if (isStandby) {
     if (mjBadge) mjBadge.textContent = "STANDBY · 示意图";
@@ -805,8 +1061,9 @@ export function renderState(s, { onEstopActivated } = {}) {
   renderMotorDashboard(s, isStandby);
   if (!isStandby) renderVisionDiagnostics(s);
 
-  // 4. Right Sidebar Top: 3-Step Workflow Rail
+  // 4. Right Sidebar Top: 3-Step Workflow Rail + Orthogonal State Tree Strip
   renderWorkflowRail(stage);
+  renderStateTree(s, isStandby);
 
   // 5. Right Sidebar Middle: STRICT Stage-Exclusive Panels!
   const pSelect = document.getElementById("panelSelectMode");
@@ -816,6 +1073,10 @@ export function renderState(s, { onEstopActivated } = {}) {
   if (pPrep) pPrep.style.display = stage === "prepare" ? "flex" : "none";
   if (pRl) pRl.style.display = stage === "rl" ? "flex" : "none";
 
+  if (stage !== "rl") {
+    const trimBoxReset = document.getElementById("rlLevelTrimBox");
+    if (trimBoxReset) delete trimBoxReset.dataset.userToggled;
+  }
   if (stage === "select_mode") {
     syncSessionGateUI(s);
   } else if (stage === "prepare") {

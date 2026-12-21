@@ -11,15 +11,80 @@ const THEME_KEY = "so101_harness_theme";
 let lastState = null;
 let statePollInFlight = false;
 let runsPollInFlight = false;
+let lastShownFaultSeq = 0;
+
+function formatPaddleRestConfirmText(s) {
+  if (s && (s.prepare_method === "manual" || s.juggle_tape_confirmed)) {
+    return "真机回 REST 确认（已加胶带模式）：全程保持夹爪闭合防撬拍，确认机械臂前方无障碍即可平滑回 REST 并卸力";
+  }
+  return "真机回 REST 确认（裸柄模式）：回 REST 将张开夹爪，我确认已单手取下球拍且机械臂前方无障碍";
+}
 
 function openEstopModal(s) {
   const modal = document.getElementById("estopModal");
   if (!modal) return;
-  const isRealLive = !!(s && s.backend === "real" && s.torque_enabled && !s.dry_run);
+  const isReal = !!(s && s.backend === "real");
+  const isRealLive = !!(isReal && s.torque_enabled && !s.dry_run);
+  const realHolding = !!(isReal && (s.gripper_holding || s.paddle_grasped) && !s.dry_run);
+  const canRet = !!(s && !s.dry_run && !(s.hw_health && s.hw_health.hw_fault));
+  const paddleWrap = document.getElementById("estopPaddleChkWrap");
+  const paddleLbl = document.getElementById("estopPaddleChkLbl");
+  const chkPaddle = document.getElementById("chkEstopPaddleRemoved");
   const chkWrap = document.getElementById("estopRealHandChkWrap");
   const chk = document.getElementById("chkEstopHandSupport");
+  const btnRest = document.getElementById("btnEstopReturnRest");
+  if (paddleWrap) paddleWrap.style.display = realHolding && canRet ? "flex" : "none";
+  if (paddleLbl) paddleLbl.textContent = formatPaddleRestConfirmText(s);
+  if (chkPaddle) chkPaddle.checked = false;
   if (chkWrap) chkWrap.style.display = isRealLive ? "flex" : "none";
   if (chk) chk.checked = false;
+  if (btnRest) btnRest.disabled = !canRet;
+  modal.style.display = "flex";
+}
+
+function openFaultHoldModal(s) {
+  const modal = document.getElementById("faultHoldModal");
+  if (!modal || !s) return;
+  const fa = s.fault_alert || {};
+  const isReal = s.backend === "real";
+  const isRealLive = !!(isReal && s.torque_enabled && !s.dry_run);
+  const realHolding = !!(isReal && (s.gripper_holding || s.paddle_grasped) && !s.dry_run);
+  const canRet = !!(fa.can_return_to_rest && !s.dry_run && !(s.hw_health && s.hw_health.hw_fault));
+
+  const titleEl = document.getElementById("faultModalTitle");
+  const descEl = document.getElementById("faultModalDesc");
+  const telemEl = document.getElementById("faultModalTelem");
+  const paddleWrap = document.getElementById("faultPaddleChkWrap");
+  const paddleLbl = document.getElementById("faultPaddleChkLbl");
+  const chkPaddle = document.getElementById("chkFaultPaddleRemoved");
+  const handWrap = document.getElementById("faultHandChkWrap");
+  const chkHand = document.getElementById("chkFaultHandSupport");
+  const btnRest = document.getElementById("btnFaultReturnRest");
+
+  if (titleEl) titleEl.textContent = `⚠️ ${fa.title || "运行异常 · 机械臂已原地定住"}`;
+  if (descEl) {
+    descEl.textContent =
+      fa.detail || "系统检测到运行异常或安全保护触发，已立即冻结当前姿态并原地定住（HOLD），保持夹爪咬合、零坠落风险。";
+  }
+  if (telemEl) {
+    const vArr = Array.isArray(s.voltage_v) && s.voltage_v.length === 6
+      ? s.voltage_v.map((v, idx) => `ID${idx + 1}=${Number(v).toFixed(1)}V`).join(" ")
+      : `最低 ${Number(s.min_voltage_v || 0).toFixed(2)}V`;
+    const maxT = Number(s.max_temp_c || 0).toFixed(1);
+    const tsTxt = fa.ts ? ` · ${fa.ts}` : "";
+    telemEl.textContent = `状态 ${s.mode || "HOLD"}${tsTxt} | 最高温度 ${maxT}°C\n6路电压：${vArr}`;
+  }
+  if (paddleWrap) paddleWrap.style.display = realHolding && canRet ? "flex" : "none";
+  if (paddleLbl) paddleLbl.textContent = formatPaddleRestConfirmText(s);
+  if (chkPaddle) chkPaddle.checked = false;
+  if (handWrap) handWrap.style.display = isRealLive ? "flex" : "none";
+  if (chkHand) chkHand.checked = false;
+  if (btnRest) {
+    btnRest.disabled = !canRet;
+    btnRest.textContent = canRet
+      ? "🏠 回到 REST 位（防刮桌平滑收回）"
+      : "🏠 串口已中断 · 不可回 REST（请托稳后断开检查）";
+  }
   modal.style.display = "flex";
 }
 
@@ -53,6 +118,18 @@ async function pollStateOnce() {
     renderState(s, {
       onEstopActivated: (st) => openEstopModal(st),
     });
+    const fa = s && s.fault_alert;
+    if (s && s.connected && fa && fa.active) {
+      const seq = Number(fa.seq || 0);
+      if (seq > 0 && seq !== lastShownFaultSeq) {
+        lastShownFaultSeq = seq;
+        openFaultHoldModal(s);
+      }
+    } else if (!s || !s.connected) {
+      lastShownFaultSeq = 0;
+      const fm = document.getElementById("faultHoldModal");
+      if (fm && fm.style.display === "flex") fm.style.display = "none";
+    }
   } catch (_) {
   } finally {
     statePollInFlight = false;
@@ -111,8 +188,11 @@ async function handleDisconnectTorqueOff(handSupported) {
   if (res && res.ok) {
     const em = document.getElementById("estopModal");
     const sm = document.getElementById("stopEndModal");
+    const fm = document.getElementById("faultHoldModal");
     if (em) em.style.display = "none";
     if (sm) sm.style.display = "none";
+    if (fm) fm.style.display = "none";
+    lastShownFaultSeq = 0;
     resetPreflightSelection();
     resetSimSliders();
     resetRunsCache();
@@ -234,6 +314,13 @@ function bindControls() {
       await pollStateOnce();
     });
   }
+  const chkOptTape = document.getElementById("chkOptionalTape");
+  if (chkOptTape) {
+    chkOptTape.addEventListener("change", async (e) => {
+      await sendCmd("confirm_juggle_tape", { confirmed: !!e.target.checked }, { toast: true });
+      await pollStateOnce();
+    });
+  }
   document.getElementById("btnStartRlMode").addEventListener("click", async () => {
     await sendCmd("start_rl_mode", {}, { toast: true });
     await pollStateOnce();
@@ -242,6 +329,13 @@ function bindControls() {
     await sendCmd("cancel_rl_mode", {}, { toast: true });
     await pollStateOnce();
   });
+  const btnRetPrep = document.getElementById("btnReturnToPrepare");
+  if (btnRetPrep) {
+    btnRetPrep.addEventListener("click", async () => {
+      await sendCmd("return_to_prepare", {}, { toast: true });
+      await pollStateOnce();
+    });
+  }
 
   // v0.7.0: Force Fault-Tolerant Torque Release (Motor Dashboard Header)
   const btnForceRel = document.getElementById("btnForceReleaseTorque");
@@ -264,15 +358,43 @@ function bindControls() {
     });
   }
 
-  // v0.7.0: Top-Cam PiP Toggle
-  const btnTopPip = document.getElementById("btnToggleTopPip");
-  const topCamPip = document.getElementById("topCamPip");
-  if (btnTopPip && topCamPip) {
-    btnTopPip.addEventListener("click", () => {
-      const shown = topCamPip.style.display === "block";
-      topCamPip.style.display = shown ? "none" : "block";
-      topCamPip.dataset.userToggled = shown ? "off" : "on";
-      btnTopPip.classList.toggle("active", !shown);
+  // Multi-Cam Desk Observation Column Toggle (zero MJPEG traffic when collapsed!)
+  const btnObsCams = document.getElementById("btnToggleObsCams");
+  const obsCamCol = document.getElementById("obsCamCol");
+  const vpRow = document.getElementById("viewportRow");
+  const setObsStreamsActive = (show) => {
+    if (!obsCamCol) return;
+    obsCamCol.style.display = show ? "grid" : "none";
+    if (vpRow) vpRow.classList.toggle("has-obs", show);
+    if (btnObsCams) btnObsCams.classList.toggle("active", show);
+    const imgTop = document.getElementById("imgTopObs");
+    const imgSide = document.getElementById("imgSideObs");
+    if (!show) {
+      if (imgTop) {
+        imgTop.dataset.streamActive = "0";
+        imgTop.removeAttribute("src");
+      }
+      if (imgSide) {
+        imgSide.dataset.streamActive = "0";
+        imgSide.removeAttribute("src");
+      }
+    } else {
+      const ts = Date.now();
+      if (imgTop && lastState && lastState.top_cam_available && imgTop.dataset.streamActive !== "1") {
+        imgTop.dataset.streamActive = "1";
+        imgTop.src = "/stream/top?t=" + ts;
+      }
+      if (imgSide && lastState && lastState.side_cam_available && imgSide.dataset.streamActive !== "1") {
+        imgSide.dataset.streamActive = "1";
+        imgSide.src = "/stream/side?t=" + ts;
+      }
+    }
+  };
+  if (btnObsCams && obsCamCol) {
+    btnObsCams.addEventListener("click", () => {
+      const shown = obsCamCol.style.display !== "none";
+      obsCamCol.dataset.userToggled = shown ? "off" : "on";
+      setObsStreamsActive(!shown);
     });
   }
 
@@ -302,15 +424,49 @@ function bindControls() {
   if (btnSensorDual) {
     btnSensorDual.addEventListener("click", async () => {
       await sendCmd("set_juggle_sensor_mode", { sensor_mode: "wrist_top_fusion" }, { toast: true });
-      if (topCamPip && topCamPip.dataset.userToggled !== "off") {
-        topCamPip.style.display = "block";
-        if (btnTopPip) btnTopPip.classList.add("active");
+      if (obsCamCol && obsCamCol.dataset.userToggled !== "off") {
+        setObsStreamsActive(true);
       }
       await pollStateOnce();
     });
   }
 
-  // v0.7.0: 5-DoF Level Trim, Save/Reset Bench Level Zero & Vision Center Zero
+  // v0.7.0+: Spatial 3x3 Paddle Leveler (step selector + directional axis buttons + Save/Reset + Advanced Z/VisZero)
+  let trimStepDeg = 2;
+  const syncStepBadges = () => {
+    document.querySelectorAll("[data-step-deg]").forEach((el) => {
+      el.textContent = `${trimStepDeg}°`;
+    });
+    document.querySelectorAll("[data-trim-step]").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.trimStep) === trimStepDeg);
+    });
+  };
+  document.querySelectorAll("[data-trim-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const v = Number(btn.dataset.trimStep || 2);
+      if (Number.isFinite(v) && v > 0) {
+        trimStepDeg = v;
+        syncStepBadges();
+      }
+    });
+  });
+  syncStepBadges();
+
+  document.querySelectorAll("[data-trim-axis]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const axis = String(btn.dataset.trimAxis || "");
+      const sign = Number(btn.dataset.trimSign || 0);
+      if (!sign) return;
+      const payload = {
+        dpitch_deg: axis === "pitch" ? sign * trimStepDeg : 0,
+        droll_deg: axis === "roll" ? sign * trimStepDeg : 0,
+        dz_mm: 0,
+      };
+      await sendCmd("level_trim", payload, { toast: true });
+      await pollStateOnce();
+    });
+  });
+
   document.querySelectorAll("[data-trim-dp], [data-trim-dr], [data-trim-dz]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const payload = {
@@ -329,12 +485,35 @@ function bindControls() {
       await pollStateOnce();
     });
   }
+  const btnSaveAndStart = document.getElementById("btnSaveAndStartRl");
+  if (btnSaveAndStart) {
+    btnSaveAndStart.addEventListener("click", async () => {
+      await sendCmd("save_and_start_rl", {}, { toast: true });
+      await pollStateOnce();
+    });
+  }
+  const btnAutoLevelRoll = document.getElementById("btnAutoLevelBallRoll");
+  if (btnAutoLevelRoll) {
+    btnAutoLevelRoll.addEventListener("click", async () => {
+      await sendCmd("auto_level_ball_roll", {}, { toast: true });
+      await pollStateOnce();
+    });
+  }
   const btnResetLevel = document.getElementById("btnResetLevelReady");
   if (btnResetLevel) {
     btnResetLevel.addEventListener("click", async () => {
       await sendCmd("reset_level_ready", {}, { toast: true });
       await pollStateOnce();
     });
+  }
+  const trimBoxEl = document.getElementById("rlLevelTrimBox");
+  if (trimBoxEl) {
+    const trimSummary = trimBoxEl.querySelector("summary");
+    if (trimSummary) {
+      trimSummary.addEventListener("click", () => {
+        trimBoxEl.dataset.userToggled = "1";
+      });
+    }
   }
   const btnCalVis = document.getElementById("btnCalibVisZero");
   if (btnCalVis) {
@@ -368,9 +547,12 @@ function bindControls() {
     sendCmd("set_options", { auto_stop_at_10s: !!e.target.checked });
   });
 
-  // Inline E-Stop banners
+  // Inline E-Stop & Fault-Hold banners
   document.querySelectorAll("[data-open-estop]").forEach((btn) => {
     btn.addEventListener("click", () => openEstopModal(lastState));
+  });
+  document.querySelectorAll("[data-open-fault]").forEach((btn) => {
+    btn.addEventListener("click", () => openFaultHoldModal(lastState));
   });
 
   // Always-Visible Bottom Safety Footer: Emergency Stop
@@ -389,6 +571,28 @@ function bindControls() {
       await pollStateOnce();
     }
   });
+  const btnEstopRest = document.getElementById("btnEstopReturnRest");
+  if (btnEstopRest) {
+    btnEstopRest.addEventListener("click", async () => {
+      const isRealHolding = !!(
+        lastState &&
+        lastState.backend === "real" &&
+        (lastState.gripper_holding || lastState.paddle_grasped) &&
+        !lastState.dry_run
+      );
+      const chkEl = document.getElementById("chkEstopPaddleRemoved");
+      const paddleRemoved = !isRealHolding || !!(chkEl && chkEl.checked);
+      if (isRealHolding && !paddleRemoved) {
+        showAlert("真机当前夹爪处于闭合态，请先勾选回 REST 安全确认框后再执行平滑回 REST！");
+        return;
+      }
+      const res = await sendCmd("return_to_rest", { paddle_removed: paddleRemoved, torque_off_on_done: true }, { toast: true });
+      if (res && res.ok) {
+        document.getElementById("estopModal").style.display = "none";
+        await pollStateOnce();
+      }
+    });
+  }
   document.getElementById("btnEstopDisconnect").addEventListener("click", async () => {
     const isRealLive = !!(lastState && lastState.backend === "real" && lastState.torque_enabled && !lastState.dry_run);
     const handOk = !isRealLive || !!document.getElementById("chkEstopHandSupport").checked;
@@ -398,6 +602,53 @@ function bindControls() {
     }
     await handleDisconnectTorqueOff(handOk);
   });
+
+  // Fault-Hold Protection Modal (Alice-Style Zero-Crash Containment: Escape & backdrop click intentionally disabled!)
+  const btnFaultRest = document.getElementById("btnFaultReturnRest");
+  if (btnFaultRest) {
+    btnFaultRest.addEventListener("click", async () => {
+      const isRealHolding = !!(
+        lastState &&
+        lastState.backend === "real" &&
+        (lastState.gripper_holding || lastState.paddle_grasped) &&
+        !lastState.dry_run
+      );
+      const chkEl = document.getElementById("chkFaultPaddleRemoved");
+      const paddleRemoved = !isRealHolding || !!(chkEl && chkEl.checked);
+      if (isRealHolding && !paddleRemoved) {
+        showAlert("真机当前夹爪处于闭合态，请先勾选回 REST 安全确认框后再执行平滑回 REST！");
+        return;
+      }
+      const res = await sendCmd("return_to_rest", { paddle_removed: paddleRemoved, torque_off_on_done: true }, { toast: true });
+      if (res && res.ok) {
+        document.getElementById("faultHoldModal").style.display = "none";
+        await pollStateOnce();
+      }
+    });
+  }
+  const btnFaultKeep = document.getElementById("btnFaultKeepHold");
+  if (btnFaultKeep) {
+    btnFaultKeep.addEventListener("click", async () => {
+      const res = await sendCmd("ack_fault_alert", {}, { toast: true });
+      if (res && res.ok) {
+        document.getElementById("faultHoldModal").style.display = "none";
+        await pollStateOnce();
+      }
+    });
+  }
+  const btnFaultOff = document.getElementById("btnFaultDisconnectOff");
+  if (btnFaultOff) {
+    btnFaultOff.addEventListener("click", async () => {
+      const isRealLive = !!(lastState && lastState.backend === "real" && lastState.torque_enabled && !lastState.dry_run);
+      const chkEl = document.getElementById("chkFaultHandSupport");
+      const handOk = !isRealLive || !!(chkEl && chkEl.checked);
+      if (isRealLive && !handOk) {
+        showAlert("真机上电中：请先单手托稳机械臂与球拍并勾选确认框后再断开卸力！");
+        return;
+      }
+      await handleDisconnectTorqueOff(handOk);
+    });
+  }
 
   // Always-Visible Bottom Safety Footer: Stop & Finish
   const stopEndModal = document.getElementById("stopEndModal");

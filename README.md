@@ -15,8 +15,8 @@
 > **证据分层说明（严守真实性边界）**：
 > - **已完成真机实测采集与 Real2Sim 建模（`real2sim/` + `reports/real2sim_v2/`）**：`118.0 g` / `L_com = 138.0 mm` 实体资产、5 组 30 Hz 标定遥操（`8,406` 帧零丢帧）、5 V STS3215 动力学留出集验证（**`0.517°` RMSE**，较上游 `1.789°` 提升 `3.46×`；`0.445°` 重力下垂误差）、`IoU = 0.8965` 腕摄几何对齐、882 帧实拍滚动白球跟踪（`0.21%` 空拍反光误报）。
 > - **已完成仿真训练与离线闭环盲测（`rl_v2/` + `reports/rl_v2/`）**：Colab L4 双阶段训练的 **V2.1 轻放 + 低空垂直落球抑振 PPO**（基于 `30.72M` 步 V2 权重继续强化 `9.22M` 步真实弹跳落球与单目视差抑振，托管于 HuggingFace [`yanshi-robotics/so101-ppo-cn2-direct-grasp-v2-20261203`](https://huggingface.co/yanshi-robotics/so101-ppo-cn2-direct-grasp-v2-20261203)）。原版轻放口径 `DR=0.5` 单目 `Poly2` 保持 **`92.0%` (`184/200`)** 零退化；开启真实乒乓球弹性（`e ≈ 0.60–0.75`）后，写实 `DR=0.5` 下轻放 **`91.5%`**、`15–60 mm` 低空垂直落球 **`79.5%`**（峰值弹跳仅 `3.5 mm`）、`15–100 mm` 视觉 `MLP` **`74.5%`**；24 组交互式真实弹跳仿真盲测（`e≈0.68`, `lat=2` 67 ms）从旧版 `33.3% (8/24)` 跃升至 **`79.2% (19/24)`**，水平拍面 `3–100 mm` **`12/12 (100%)`**，末 3 秒贴拍稳态率 **`100.0%`**（零颠球）。
-> - **已完成软件与仿真交互测试台验收（`rl_v2/harness/`）**：默认 `STANDBY` 待机启动页 + 选模式只读系统检测 + 断开先于切换排他锁 + 5 项单源真值 `RUN RL` 准入 + H.264 同步遥测曲线回放 + 中/英双语 UI v2，全套自动化单测与浏览器端到端验收均已通过。
-> - **待操作者亲手执行的真机实测项**：使用 `rl_v2/harness/` 在物理 5 V SO-101 上完成 20 轮独立放球平衡验收与 5 V 压降/温升记录（全部真机上电与动作须由操作者亲手确认执行）。
+> - **已完成软件与仿真交互测试台验收（`rl_v2/` · `v0.8.0`）**：单源真值操作空间控制契约（`BladeTaskCommand` / `BladeOperationalSpaceMapper` / 3 态偏置一致 `BiasConsistentBallEKF3State` + Smith 预估器，训练环境与部署状态机 300 步轨迹误差 `< 1e-6`）、`960 Hz`（`condim=6`）滚动接触物理（`2–20 cm` 落球恢复系数 `e_sim ≈ 0.69–0.71 < 1.0`）、4-DOF `SE(3)` 夹持几何辨识与 `0.40 s` 滚球自动调平、60 fps 手动曝光锁 + `/dev/v4l/by-path/` 三摄（`wrist` / `top` / `side`）空间三角化与并行 H.264 录制、五相受控颠球监督器以及 `132/132` 自动化单元与集成测试全部通过。
+> - **待操作者亲手执行的真机实测项**：使用 `rl_v2/harness/` 在物理 5 V SO-101 上按阶梯完成 `v0.8.0` 放球平衡验收、30 s 扫频/落球恢复系数采集与 5 V 压降/温升记录（全部真机上电与动作须由操作者亲手确认执行）。
 
 ---
 
@@ -65,48 +65,44 @@ so101-balance-harness
 
 启动后在浏览器打开 **`http://127.0.0.1:8180/`**（单屏 `100vh` 零滚动工作台；点击右上角 **`?`** 查看详细说明、切换 **`Poly2 / MLP`** 与 `10s 自动定住`、查阅历史 Run 回放，或切换 **`中文 / EN`** 与 **浅色 / 深色主题**）：
 
-1. **Step 1 · `Select Mode`（灰态待机 · 棚拍示意图预览）**：默认零串口、零相机、零仿真占用；左侧展示高精 MuJoCo 3D / 腕部示意图预览、**视觉球位雷达**与 **5V 电机遥测面板**，右侧仅显示 `SIM 仿真` / `REAL 真机` 选择与只读系统检测，全部 `PASS` 并连接后进入 Prepare Mode。
-2. **Step 2 · `Prepare Mode`（极简两步：Start Teleop → Prepare Complete）**：机械臂从 `REST` 起步，系统首先检查供电/温控与主臂状态；通过后点击 **`🕹️ Start Teleop`**（内置 `≤ 36°/s` 平滑软追随，无需繁琐手工对齐）抓起球拍并摆到理想悬停姿态，满意后手动点击 **`✅ Prepare Complete`** 锁定该姿态为 `q_prepare` 并进入 **`RL Mode`**（SIM 模式下无实体主臂时可展开虚拟滑块抽屉使用一键快捷摆拍辅助测试）。
-3. **Step 3 · `RL Mode`（极简双按钮：`Start RL Mode` / `Cancel RL Mode`）**：进入后机械臂默认定住不动，所有姿态微调均被锁定，右侧仅保留 **启动/取消 RL 两个主按钮**（与 SIM 拖球圆块）：
-   - **`▶ Start RL Mode`**：启动策略后，在 **SIM 模式** 下按住右侧 **40 mm 物理白球**（或直接抓取拍面/桌面上的球）拖到左侧 **MuJoCo 3D 视口**空中任意位置（滚轮可调离拍落高 `8–180 mm`，默认 `50 mm`，显示实时重力铅垂线），松手后按真实重力（`-9.81 m/s²`）与乒乓球弹性碰撞（`e ≈ 0.65–0.70`）自由坠落——轻放拍面或低空垂直落拍弹跳均能自动阻尼稳停贴拍，松在拍外则自然掉到桌面而不被删除（左侧雷达严格仅展示视觉识别模型输出，与放球物理完全解耦）；在 **REAL 模式** 下腕摄切换真实画面、MuJoCo 同步镜像真实关节且禁用模拟放球，直接轻放或低距离垂直轻落实体球上拍。识别到白球即 30 Hz RL 阻尼稳球，球离开拍面后归档 **H.264 视频 + 4 联 5V 遥测曲线** 并**自动平滑恢复至 Prepare 姿态**等待下一次放球；
-   - **`⏹ Cancel RL Mode`**：立刻停止策略与回位动作，恢复原地定住不动（忽略拍面上的球）。
-4. **常驻底部安全区（任意模式可见）**：
-   - **`🛑 紧急停止`**（快捷键 `Space`）：`<35 ms` 立刻原地定住（未上电态保持卸力），弹出「▶ 恢复运行」或「⚡ 断开并卸力」；
-   - **`⏹ 停止并结束`**：弹出「🏠 回到 REST 位（防刮桌 3 航点闭环收回；Manual/胶带模式全程保持夹爪闭合不强张）」或「⚡ 断开并卸力（返回 Select Mode）」。
+1. **Step 1 · `Select Mode`（灰态待机 · 棚拍示意图预览）**：默认零串口、零相机、零仿真占用；左侧展示高精 MuJoCo 3D / 腕部示意图预览、**视觉球位雷达**与 **5V 电机遥测面板**，右侧仅显示 `SIM 仿真` / `REAL 真机` 选择与只读系统检测（含方案 A 5V 总线中位数分级、独立只读 `Dry-Run` 与 REAL 主臂链路核验），全部 `PASS` 并连接后进入 Prepare。
+2. **Step 2 · `Prepare`（统一主臂遥操 → `Finish Preparation` 立刻定住）**：连接后保持未上电（`Torque OFF`），顶栏与右侧状态树同步显示 **球拍抓握状态**（`未持拍 / 主臂抓拍中 / 已抓握球拍 / 已持拍·遮挡`）与 **策略状态**（`策略未激活 / 策略未激活，准备中 / 策略激活`）。点击 **`🕹️ Prepare（主臂遥操）`** 用主臂夹稳裸柄球拍（默认免胶带，由 `AdaptiveGripperGuard` 在 `[7%, 55%]` 安全控力；SIM 无实体主臂时展开虚拟滑块/快捷持拍），准备好后点击 **`✅ Finish Preparation（完成准备并定住）`**（零重拦截，立刻原地定住 `HOLD` 让操作者松开主臂）进入 **`RL Mode`**。
+3. **Step 3 · `RL Mode`（`Start RL Mode` 轻量检 + 自动归位 → `策略激活`）**：进入后机械臂默认定住（`策略未激活`），支持可选「已加绕胶带」与 **`↩ 返回 Prepare（主臂调整）`** 不断电回退：
+   - **`▶ Start RL Mode`**：先执行 4 项轻量检测（5V/温控正常、腕摄在线、`7% ≤ F6 ≤ 55%` 非空爪、腕摄见红胶皮）。若未就绪（例如空爪 `F6=1%` 或遮挡）则原地定住并醒目显示 **`⏳ 策略未激活，准备中`** 及原因（可点 `↩ 返回 Prepare` 重调，或条件满足自动继续）；全部通过后在 **`⏳ 策略未激活，准备中`** 状态下经 `System0LiftToReadyPlanner`（`≤ 24°/s`、防刮桌、冻结夹爪）自动平滑移至规定 Ready 位姿（若刚用 `level_trim` 手动调平或已在 `≤ 6°` 内则保留不动）并完成 `0.8 s` 重力校准，随后切换为 **`🟢 策略激活`**！在 **SIM 模式** 下拖 40 mm 物理白球到 3D 拍面松手（滚轮调落高 `8–180 mm`），在 **REAL 模式** 下轻放或低落实体白球即 30 Hz 控球，球离拍后自动归档 H.264 视频与 5V 遥测并平滑回规定位姿保持激活；
+   - **`⏹ Cancel RL Mode`**：随时可中止移位或策略，立刻原地定住（`HOLD` · `策略未激活`）。
+4. **常驻底部安全区与零闪退故障定住（任意模式可见）**：
+   - **`🛑 紧急停止`**（快捷键 `Space`）：`<35 ms` 立刻原地定住（未上电态保持卸力），弹出「▶ 恢复运行 / 🏠 回到 REST 位 / ⚡ 断开并卸力」；
+   - **`⏹ 停止并结束`**：弹出「🏠 回到 REST 位（防刮桌 3 航点闭环收回；勾选胶带模式全程保持夹爪闭合防撬拍）」或「⚡ 断开并卸力（返回 Select Mode）」；
+   - **运行异常零闪退保护**：运行期如遇策略/监督器异常或 5V/温度越界，后台不闪退、不突然卸力，立刻原地定住 `HOLD` 并自动弹出警告框供一键平滑回 REST。
 
-### 完整状态机与交互流程（`v0.4.0`）
+### 完整状态机与交互流程（`v0.8.0`）
 
-> **核心安全原则**：`Manual` 模式下默认保持 **未上电（`Torque OFF`）**；无论 `Manual → Lock & Lift to Ready` 还是 `Teleop → Start Teleop`，**任何触发舵机上电的操作必须先通过实时「上电前安全检测」（总线 6/6、5V 电压 `> 4.4 V`、温度 `< 55 °C`、编码器限位、急停态、腕摄红胶皮/主臂前提），任一项不合格即禁止上电**。
+> **核心原则**：连接进入默认 **未上电（`Torque OFF`）**；**球拍抓握状态（`paddle_grasp_state`）** 与 **策略激活状态（`policy_activation_state`）** 作为正交状态树实时暴露。`Finish Preparation` 零重拦截一键定住，轻量 4 项检测与防刮桌自动归位集中在 **`Start RL Mode`**，既杜绝空爪 `F6=1%` 误激活策略，又保持顺滑上手体验。
 
 ```mermaid
 flowchart TD
-    S0["1. Select Mode: SIM 仿真 / REAL 真机 (连接后默认未上电 Torque OFF)"] --> PSEL
+    S0["a-b. Select Mode: SIM 仿真 / REAL 真机 (方案 A 轻量只读预检 PASS → 连接后 6/6 未上电)<br/>状态树：⚪ 未持拍 · ⚪ 策略未激活"] --> PREP
 
-    subgraph PREP["2. Prepare Mode (三入口 · 默认零上电)"]
-        PSEL["选择 Prepare 方式"] --> PM["Manual (默认 · 未上电 Torque OFF): 手工装拍/贴胶带 + 腕摄红胶皮对齐框"]
-        PSEL --> PT["Teleop (主臂遥操): 进入前未上电，启动前须通过上电门禁"]
-        PSEL --> PV["VLA (自动抓拍 · 敬请期待): 保留按钮占位，当前置灰不可点击"]
-
-        PM --> GATE1{"上电前安全检测: 总线 / 5V / 温控 / 编码器 / 红胶皮入镜"}
-        GATE1 -- "任一不合格" --> BLOCK1["禁止上电: 按钮禁用 + 红字逐项提示"]
-        GATE1 -- "全部 PASS" --> LIFT["Lock & Lift to Ready: 0° 跳变原地锁稳 → 3 航点防刮桌慢速抬平至 q_ready"]
-
-        PT --> GATE2{"上电前安全检测: 总线 / 5V / 温控 / 编码器 / 主臂就绪"}
-        GATE2 -- "任一不合格" --> BLOCK2["禁止上电"]
-        GATE2 -- "全部 PASS" --> TEL["Start Teleop → Prepare Complete: 软追随抓拍 + 自动腕部调平"]
+    subgraph PREP["c-d. Prepare (统一主臂遥操 · 默认裸柄免胶带)"]
+        PT["🕹️ Prepare (Start Teleop): 上电前轻检通过 → ≤36°/s 软追随抓握球拍<br/>状态树：🟡 主臂抓拍中 → 🟢 已抓握球拍 (7%≤F6≤55% 且见红胶皮)"]
+        PT --> FIN["✅ Finish Preparation: 零重拦截 · 立即原地定住 HOLD (可立刻松开主臂)"]
     end
 
-    LIFT --> RSEL
-    TEL --> RSEL
+    FIN --> RSEL
 
-    subgraph RLM["3. RL Mode (双策略任务模式 · 单腕摄闭环)"]
-        RSEL["选择 RL 任务模式"] --> RB["RL Mode · Balance (默认主力): V3 Quiet-5V 平衡策略 · 无需胶带"]
-        RSEL --> RJ["RL Mode · 击球/颠球 (5-15 cm): Juggle V1 先稳后拍策略 · 需胶带确认"]
-        RB --> RUN["Start RL Mode / Cancel RL Mode"]
-        RJ --> RUN
+    subgraph RLM["e. RL Mode (轻量 4 项检测 → 自动移至规定 Ready 位姿 → 策略激活)"]
+        RSEL["进入 RL Mode (定住 HOLD · ⚪ 策略未激活)<br/>Balance 平衡(免胶带) / Juggle 颠球(需胶带) · 支持 ↩ 返回 Prepare"] --> CLICK["点击 ▶ Start RL Mode"]
+        CLICK --> CHK{"轻量 4 项检测<br/>5V/温控 · 腕摄在线 · 7%≤F6≤55% · 见红胶皮"}
+        CHK -- "未就绪 (如空爪 F6=1% / 遮挡)" --> WAIT["保持 HOLD 定住<br/>⏳ 策略未激活，准备中 (提示原因 · 可点 ↩ 返回 Prepare)"]
+        WAIT -. "条件就绪自动继续" .-> MOVE
+        CHK -- "全部通过" --> MOVE["⏳ 策略未激活，准备中<br/>防刮桌平滑移至规定 Ready 位姿 (≤24°/s · 冻结夹爪) → 0.8s 重力校准"]
+        MOVE --> ACT["🟢 策略激活 (RL_ARMED / RL_ACTIVE)<br/>放球即 30 Hz 控球 · 球离拍自动回规定位姿保持激活"]
+        ACT -- "⏹ Cancel RL Mode" --> RSEL
     end
 
-    RUN --> RET["Stop & End (System-0 慢速回 REST 落桌): Manual/胶带模式全程保持夹爪闭合 → 落稳后卸力"]
+    WAIT -- "↩ 返回 Prepare (不断电 HOLD)" --> PT
+    RSEL --> RET["f. 结束流程: 🛑 紧急停止 / ⏹ 停止并结束 (3 航点防刮桌回 REST 或安全卸力) / 异常定住弹窗回 REST"]
+    ACT --> RET
 ```
 
 ---
@@ -138,12 +134,12 @@ uv sync --extra hardware
 pip install -e ".[hardware]"
 ```
 
-### 2. 准备标定档与双摄配置
+### 2. 准备标定档与三摄配置
 1. 完成 SO-101 Follower（与可选 Leader）的 LeRobot 标定，标定 JSON 放在 `calibration/{follower,leader}/so101-{follower,leader}.json` 或默认 `~/.cache/huggingface/lerobot/calibration/`（系统会自动发现）。
-2. 复制模板并绑定你的腕部摄像头（必需）与顶摄（可选）：
+2. 复制模板并绑定腕部摄像头（必需）以及顶摄/侧摄（可选，用于三维三角化与同步观测录档）：
    ```bash
    cp configs/cameras.example.json configs/cameras.json
-   # 建议在 Linux 使用稳定的 /dev/v4l/by-id/*-video-index0 路径，避免重启漂移
+   # 建议在 Linux 使用稳定的 /dev/v4l/by-path/*-video-index0 或 /dev/v4l/by-id/*-video-index0 路径，避免同型号相机碰撞或重启漂移
    ```
    > `calibration/` 与 `configs/cameras.json` 已加入 `.gitignore`，切勿提交本地硬件设备号到 Git。
 
@@ -242,9 +238,9 @@ HF_ENDPOINT=https://hf-mirror.com so101-download-weights --force
 # 运行开源卫生、50/50 冻结基线与权重完整性门禁
 python3 scripts/check_oss_hygiene.py
 
-# 运行全套单元测试与集成测试（零物理硬件需求）
-pytest -v real2sim/tests/test_gripper_guard.py rl_v2/tests/test_env_invariants.py rl_v2/tests/test_harness.py
+# 运行全套 132 项单元测试与集成测试（零物理硬件需求）
+pytest -q real2sim/tests/ rl_v2/tests/
 ```
 
 - **开源协议**：本仓库原创代码与文档采用 **[Apache License 2.0](LICENSE)**；子目录 [`balance/`](balance/LICENSE) 保留上游 `zecice/so101-pingpong-balance` 的原始 **MIT License** 与 50/50 SHA-256 锁定快照。
-- **引用与安全**：学术或课程引用请参考 [`CITATION.cff`](CITATION.cff)；真机操作安全与漏洞反馈请阅读 [`SECURITY.md`](SECURITY.md)。
+- **引用与安全**：学术或工程项目引用请参考 [`CITATION.cff`](CITATION.cff)；真机操作安全与漏洞反馈请阅读 [`SECURITY.md`](SECURITY.md)。

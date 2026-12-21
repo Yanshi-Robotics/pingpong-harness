@@ -59,6 +59,9 @@ def eval_episodes(
     fd = FdVelV2(blade_radius=BLADE_RADIUS_M)
 
     eff_dr = float(dr_scale) if domain_rand else 0.0
+    contract = getattr(ctrl, "deploy_contract", None)
+    ctrl_space = str(getattr(contract, "control_space", "legacy_joint_5dof"))
+    is_v6 = ctrl_space in ("wrist_2dof_residual", "wrist_2dof_direct")
     env = CN2DirectGraspEnv(
         obs_mode="image" if mode == "vision" else "controller",
         image_hw=image_hw,
@@ -67,6 +70,10 @@ def eval_episodes(
         min_latency=min(latencies),
         max_latency=max(latencies),
         act_hist=ctrl.act_hist,
+        control_space=ctrl_space if is_v6 else "legacy_joint_5dof",
+        action_lpf_alpha=float(getattr(contract, "action_lpf_alpha", 1.0)) if is_v6 else 1.0,
+        qd_ema_alpha=float(getattr(contract, "qd_ema_alpha", 1.0)) if is_v6 else 1.0,
+        residual_max_deg=float(getattr(contract, "residual_max_deg", 4.0)) if is_v6 else 4.0,
         ball_noise=1.0 if (mode == "state" and domain_rand) else 0.0,
         drop_prob=drop_prob,
         drop_max_height_m=drop_max_mm * 1e-3,
@@ -89,8 +96,10 @@ def eval_episodes(
                     env.eval_bg_preset = bg_presets[ep_global % len(bg_presets)]
                 ep_global += 1
                 obs, _ = env.reset(seed=ep_seed)
+                ctrl.reset_hidden()
                 env._action_delay = lat
                 env._delay_buf = [np.zeros(5, dtype=np.float64) for _ in range(lat)]
+                env._q_cmd_delay_buf = [env._q_home_target.copy() for _ in range(lat)]
                 fd.reset()
                 if est_runner is not None:
                     est_runner.reset()
@@ -118,7 +127,11 @@ def eval_episodes(
                             u_gt, w_gt, _, _ = env.ball_in_blade()
                             pos_errs_mm.append(float(np.hypot(p_est[0] * BLADE_RADIUS_M - u_gt, p_est[1] * BLADE_RADIUS_M - w_gt) * 1000.0))
                         b_obs = fd.update(p_est, visible=vis_ok)
-                        c_obs = env.controller_obs(ball_obs_override=b_obs)
+                        if is_v6:
+                            env._last_seen_packet = (np.asarray(p_est, dtype=np.float64).copy(), bool(vis_ok), t + 2)
+                            c_obs = env.controller_obs()
+                        else:
+                            c_obs = env.controller_obs(ball_obs_override=b_obs)
                     else:
                         c_obs = obs
                     a = controller_action_v2(ctrl, c_obs)

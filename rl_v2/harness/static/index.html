@@ -18,8 +18,9 @@
         </svg>
       </div>
       <span class="brand-title">pingpong-harness · SO-101 5V RL Workbench</span>
-      <span id="topVersionPill" class="hz-pill">v0.7.0</span>
+      <span id="topVersionPill" class="hz-pill">v0.8.0</span>
       <span id="topStatusPill" class="badge badge-idle"><span class="dot"></span>SELECT MODE</span>
+      <span id="topGraspPill" class="badge badge-idle" title="状态树：当前是否抓握乒乓球拍"><span class="dot"></span>未持拍</span>
       <span id="topHzPill" class="hz-pill">0.0 Hz</span>
     </div>
     <div class="tb-right">
@@ -31,8 +32,8 @@
   <main class="workbench">
     <!-- LEFT WORKSPACE (~70%): Top Row = MuJoCo 3D + Wrist Cam | Bottom Row = Vision Radar + 5V Motor Dashboard -->
     <section class="left-workspace">
-      <!-- Top Row: Two Synchronized Live Viewports (Studio Preview Thumbs in Select Mode) -->
-      <div class="viewport-row">
+      <!-- Top Row: Synchronized Live Viewports (MuJoCo 3D + Wrist Cam + Optional Collapsible 2-Cam Desk Observation Column) -->
+      <div id="viewportRow" class="viewport-row">
         <div class="card vp-card">
           <div id="vpMujoco" class="viewport-stage">
             <img id="imgMujoco" src="/stream/mujoco" alt="MuJoCo 3D Twin" draggable="false" />
@@ -68,17 +69,37 @@
               <span id="wristDistPill" class="vp-subtag">PREVIEW</span>
             </div>
             <div class="vp-overlay-tr cam-presets">
-              <button type="button" id="btnToggleTopPip" class="cam-pill" title="显示/隐藏顶部俯视摄像头画中画 (Top Cam)" disabled>📷 顶摄</button>
+              <button type="button" id="btnToggleObsCams" class="cam-pill" title="显示/隐藏桌面双视角观测摄像头 (Top + Side，纯观测与日志录屏)" data-i18n="obsCamsBtn" disabled>📷 桌面双摄</button>
               <button type="button" id="btnToggleVisionDiag" class="cam-pill" data-i18n="visionDiagBtn">🔬 视觉体检</button>
             </div>
-            <div id="topCamPip" class="top-cam-pip" style="display:none">
-              <div class="top-pip-hd">
-                <span>TOP CAM</span>
-                <span id="topPipStatus" class="mono">OFF</span>
-              </div>
-              <img id="imgTopPip" src="/stream/top" alt="Top Overhead Camera" draggable="false" />
-            </div>
             <div id="wristEventPill" class="vp-overlay-bl">腕部视觉示意图 · 连接后切换为实时检测画面</div>
+          </div>
+        </div>
+
+        <div id="obsCamCol" class="obs-cam-col" style="display:none" aria-label="Desktop Observation Cameras">
+          <div id="obsCardTop" class="card vp-card obs-vp-card">
+            <div class="viewport-stage">
+              <img id="imgTopObs" alt="Top Overhead Observation Camera" draggable="false" />
+              <div class="vp-overlay-tl">
+                <span class="vp-tag">TOP · 俯视观测</span>
+                <span id="topObsStatus" class="vp-subtag">OFF</span>
+              </div>
+              <div class="vp-overlay-tr">
+                <span id="topRecDot" class="obs-rec-pill" style="display:none">● REC</span>
+              </div>
+            </div>
+          </div>
+          <div id="obsCardSide" class="card vp-card obs-vp-card">
+            <div class="viewport-stage">
+              <img id="imgSideObs" alt="Side Desk Observation Camera" draggable="false" />
+              <div class="vp-overlay-tl">
+                <span class="vp-tag">SIDE · 桌面侧视</span>
+                <span id="sideObsStatus" class="vp-subtag">OFF</span>
+              </div>
+              <div class="vp-overlay-tr">
+                <span id="sideRecDot" class="obs-rec-pill" style="display:none">● REC</span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -174,7 +195,7 @@
         <span class="wf-arrow">→</span>
         <div id="wfStep2" class="wf-step">
           <span class="wf-num">2</span>
-          <span class="wf-lbl" data-i18n="wfPrepare">Prepare Mode</span>
+          <span class="wf-lbl" data-i18n="wfPrepare">Prepare</span>
         </div>
         <span class="wf-arrow">→</span>
         <div id="wfStep3" class="wf-step">
@@ -182,6 +203,19 @@
           <span class="wf-lbl" data-i18n="wfRl">RL Mode</span>
         </div>
       </nav>
+
+      <!-- Orthogonal State Tree Strip: Paddle Grasp State & RL Policy Activation State -->
+      <div id="stateTreeBar" class="card state-tree-bar" aria-label="Robot State Tree">
+        <div class="st-node">
+          <span class="st-lbl">球拍抓握</span>
+          <span id="stGraspPill" class="mini-pill">⚪ 未持拍</span>
+        </div>
+        <span class="st-sep" aria-hidden="true">|</span>
+        <div class="st-node">
+          <span class="st-lbl">策略状态</span>
+          <span id="stPolicyPill" class="mini-pill">⚪ 策略未激活</span>
+        </div>
+      </div>
 
       <div class="sidebar-body">
         <!-- ================= STAGE 1: SELECT MODE ================= -->
@@ -236,24 +270,23 @@
           </div>
         </section>
 
-        <!-- ================= STAGE 2: PREPARE MODE (3-Entry: Manual / Teleop / VLA[disabled] -> Lock & Lift) ================= -->
+        <!-- ================= STAGE 2: PREPARE MODE (Unified Leader Teleop -> Finish Preparation HOLD) ================= -->
         <section id="panelPrepareMode" class="card stage-panel stage-prepare" style="display:none">
           <div class="stage-head">
-            <span id="prepBackendTitle" class="stage-title">Prepare Mode</span>
+            <span id="prepBackendTitle" class="stage-title">Prepare · 主臂遥操准备</span>
             <span id="prepModePill" class="badge badge-hold"><span class="dot"></span>IDLE · 未上电</span>
           </div>
 
-          <!-- 3-Entry Prepare Method Bar: Manual (Unpowered) | Teleop | VLA (Disabled Placeholder) -->
-          <div class="prep-method-bar" role="group" aria-label="Prepare Method">
-            <button type="button" id="btnPrepManual" class="pm-btn active" title="未上电装拍与贴胶带，全部体检通过后一键上电并平滑抬平">🖐️ Manual</button>
-            <button type="button" id="btnPrepTeleop" class="pm-btn" title="使用实体主臂或仿真虚拟滑块遥操抓拍">🕹️ Teleop</button>
-            <button type="button" id="btnPrepVla" class="pm-btn pm-disabled" disabled title="VLA 自动抓拍策略暂未开放，敬请期待">🤖 VLA</button>
+          <!-- Unified Prepare Method Bar: Leader Teleop (Canonical) | VLA (Disabled Placeholder) -->
+          <div class="prep-method-bar two-col" role="group" aria-label="Prepare Method">
+            <button type="button" id="btnPrepTeleop" class="pm-btn active" title="统一使用主臂（Leader）协助抓拍与摆姿，默认裸柄免胶带">🕹️ 主臂 Prepare (Teleop)</button>
+            <button type="button" id="btnPrepVla" class="pm-btn pm-disabled" disabled title="VLA 自动抓拍策略暂未开放，敬请期待">🤖 VLA（敬请期待）</button>
           </div>
 
           <!-- Active Lock & Lift to Ready Banner -->
           <div id="liftBanner" class="retract-banner lift-banner" style="display:none">
             <div class="retract-top">
-              <strong id="liftMsg">🔒 正在防刮桌平滑抬升至 Ready 位姿...</strong>
+              <strong id="liftMsg">🔒 正在防刮桌平滑移至规定 Ready 位姿...</strong>
               <span id="liftPct" class="mono">0%</span>
             </div>
             <div class="prog-track"><div id="liftFill" class="prog-fill emerald" style="width:0%"></div></div>
@@ -274,10 +307,16 @@
             <button type="button" class="btn btn-xs btn-emerald" data-open-estop="1">处理急停</button>
           </div>
 
-          <!-- Compact Universal Pre-Power-On & Prepare Readiness Check Card -->
+          <!-- Active Fault-Hold Banner -->
+          <div id="faultBannerPrep" class="estop-banner fault-banner" style="display:none">
+            <span id="faultBannerPrepMsg">⚠️ 触发异常保护 · 机械臂已原地定住</span>
+            <button type="button" class="btn btn-xs btn-primary" data-open-fault="1">处理 / 回 REST</button>
+          </div>
+
+          <!-- Compact Lightweight Pre-Power-On Health Check Card -->
           <div id="prepCheckCard" class="prep-check-card">
             <div class="prep-check-hd">
-              <span id="prepCanProceedLabel" class="prep-check-title">⚡ 上电前安全检测...</span>
+              <span id="prepCanProceedLabel" class="prep-check-title">⚡ 主臂准备就绪检测...</span>
               <span id="prepCanProceedPill" class="mini-pill">检测中</span>
             </div>
             <div id="powerOnGatePills" class="prep-pills-grid">
@@ -286,30 +325,25 @@
               <span id="ppGrasp" class="mini-pill">未持拍</span>
               <span id="ppBlade" class="mini-pill">红胶皮 --</span>
             </div>
-            <div id="prepCheckHint" class="prep-check-hint">Manual 模式下舵机未上电，装拍并通过全部上电前检测后点击「Lock & Lift to Ready」。</div>
+            <div id="prepSafetyBadges" class="gate-badges-row">
+              <span id="prepGripGuardPill" class="mini-pill">夹爪护锁 --</span>
+              <span id="prepOptFovPill" class="mini-pill">光学视野 --</span>
+            </div>
+            <div id="prepCheckHint" class="prep-check-hint">点击「Prepare（主臂遥操）」用主臂夹住裸柄球拍（免胶带），准备好后点「Finish Preparation」立刻定住。</div>
             <div id="prepPostureWarn" class="rl-tilt-warn" style="display:none"></div>
           </div>
 
-          <!-- Manual Mode Action Stack: Unpowered Mount -> Lock & Lift to Ready -->
-          <div id="prepManualStack" class="prep-action-stack">
-            <button type="button" id="btnLockLiftReady" class="btn btn-hero-emerald" disabled>
-              <span>🔒</span>
-              <span id="btnLockLiftLbl">Lock &amp; Lift to Ready</span>
-            </button>
-            <div id="prepManualHint" class="prep-sub-hint">当前未上电（Torque OFF）。请先将球拍装入夹爪（颠球模式建议加绕静电/防滑胶带），全部检测绿勾后点击上电并防刮桌平滑抬平。</div>
-          </div>
-
-          <!-- Teleop Mode 2-Step Action Stack: Start Teleop -> Prepare Complete -->
-          <div id="prepTeleopStack" class="prep-action-stack" style="display:none">
+          <!-- Unified Teleop 2-Step Action Stack: Prepare (Start Teleop) -> Finish Preparation (HOLD) -->
+          <div id="prepTeleopStack" class="prep-action-stack">
             <button type="button" id="btnStartTeleop" class="btn btn-hero-primary">
               <span>🕹️</span>
-              <span id="btnStartTeleopLbl" data-i18n="btnStartTeleop">Start Teleop</span>
+              <span id="btnStartTeleopLbl" data-i18n="btnStartTeleop">Prepare（主臂遥操）</span>
             </button>
             <button type="button" id="btnPrepareComplete" class="btn btn-hero-emerald" disabled>
               <span>✅</span>
-              <span data-i18n="btnPrepareComplete">Prepare Complete</span>
+              <span data-i18n="btnPrepareComplete">Finish Preparation（完成准备并定住）</span>
             </button>
-            <div id="prepCompleteHint" class="prep-sub-hint">上电前须通过安全检测；点 Start Teleop 抓拍摆姿，完成后点 Prepare Complete 进入 RL Mode。</div>
+            <div id="prepCompleteHint" class="prep-sub-hint">点「Prepare」启动主臂软追随抓拍，抓好后点「Finish Preparation」立刻原地定住并松开主臂。</div>
           </div>
 
           <!-- SIM-Only Grasp Coach Strip -->
@@ -348,11 +382,15 @@
             <button type="button" id="btnRlTaskJuggle" class="rt-btn">🏓 击球/颠球 <span class="rt-tag warn">需胶带</span></button>
           </div>
 
-          <!-- Balance Policy Hot-Switcher (visible in Balance task mode) -->
+          <!-- Balance Policy Hot-Switcher & Optional Bare-vs-Tape Toggle (visible in Balance task mode) -->
           <div id="rlBalancePolicyBar" class="policy-pick-row">
             <label for="selBalancePolicy" class="pp-lbl">平衡策略</label>
             <select id="selBalancePolicy" class="pp-select" title="切换已训练平衡策略权重（暂停态可随时热切换）"></select>
           </div>
+          <label id="balOptTapeRow" class="rjb-tape-chk opt-tape-chk">
+            <input type="checkbox" id="chkOptionalTape" />
+            <span>已加绕胶带加固（可选 · 默认免胶带；勾选后回 REST 不张爪）</span>
+          </label>
 
           <!-- Juggling Mode Compact Safety, Policy, Sensor Fusion & Rhythm Strip -->
           <div id="rlJuggleBox" class="rl-juggle-box" style="display:none">
@@ -382,64 +420,34 @@
             <div id="rlJuggleWarn" class="rjb-warn" style="display:none"></div>
           </div>
 
-          <!-- 5-DoF Level Trim, Bench Level Zero & Vision Center Zero Bar (visible in HOLD / RL Paused) -->
-          <details id="rlLevelTrimBox" class="level-trim-box" style="display:none" open>
-            <summary class="lt-head">
-              <span>📐 拍面水平微调 &amp; 零位标定</span>
-              <span id="benchCalibPill" class="mini-pill">未标定</span>
-            </summary>
-            <div class="lt-body">
-              <div class="lt-row">
-                <span class="lt-lbl">俯仰 Pitch</span>
-                <div class="lt-btns">
-                  <button type="button" class="btn-trim" data-trim-dp="-3">-3°</button>
-                  <button type="button" class="btn-trim" data-trim-dp="-1">-1°</button>
-                  <button type="button" class="btn-trim" data-trim-dp="1">+1°</button>
-                  <button type="button" class="btn-trim" data-trim-dp="3">+3°</button>
-                </div>
-              </div>
-              <div class="lt-row">
-                <span class="lt-lbl">横滚 Roll</span>
-                <div class="lt-btns">
-                  <button type="button" class="btn-trim" data-trim-dr="-3">-3°</button>
-                  <button type="button" class="btn-trim" data-trim-dr="-1">-1°</button>
-                  <button type="button" class="btn-trim" data-trim-dr="1">+1°</button>
-                  <button type="button" class="btn-trim" data-trim-dr="3">+3°</button>
-                </div>
-              </div>
-              <div class="lt-row">
-                <span class="lt-lbl">高度 Z</span>
-                <div class="lt-btns">
-                  <button type="button" class="btn-trim" data-trim-dz="-5">-5mm</button>
-                  <button type="button" class="btn-trim" data-trim-dz="5">+5mm</button>
-                  <button type="button" id="btnSaveLevelReady" class="btn-trim btn-trim-save" title="将当前肉眼水平位保存为本机零位（后续 Lock &amp; Lift 与 RL 直接复用）">💾 设为水平零位</button>
-                  <button type="button" id="btnResetLevelReady" class="btn-trim" title="恢复默认标定">↺</button>
-                </div>
-              </div>
-              <div class="lt-row">
-                <span class="lt-lbl">视觉校零</span>
-                <span id="visZeroReadout" class="mono lt-zero-val">(0.0, 0.0)mm</span>
-                <div class="lt-btns" style="margin-left:auto">
-                  <button type="button" id="btnCalibVisZero" class="btn-trim" title="白球静止放拍心后点击，消除夹持偏心零偏">🎯 球心校零</button>
-                  <button type="button" id="btnResetVisZero" class="btn-trim" title="清零视觉中心偏置">清零</button>
-                </div>
-              </div>
-            </div>
-          </details>
-
           <!-- Active E-Stop Banner -->
           <div id="estopBannerRl" class="estop-banner" style="display:none">
             <span>🛑 急停锁存中 · 机械臂已原地定住</span>
             <button type="button" class="btn btn-xs btn-emerald" data-open-estop="1">恢复 / 断开</button>
           </div>
 
-          <!-- Clean Stopwatch & RL Status Card -->
-          <div id="rlHeroCard" class="rl-hero">
+          <!-- Active Fault-Hold Banner -->
+          <div id="faultBannerRl" class="estop-banner fault-banner" style="display:none">
+            <span id="faultBannerRlMsg">⚠️ 触发异常保护 · 机械臂已原地定住</span>
+            <button type="button" class="btn btn-xs btn-primary" data-open-fault="1">处理 / 回 REST</button>
+          </div>
+
+          <!-- Unmistakable HOLD + Ball-Placed Alert Banner -->
+          <div id="holdBallAlertBanner" class="hold-ball-alert-banner" style="display:none">
+            <span>⚠️ 检测到白球已放上拍面，但当前处于 HOLD 未激活控球！请立即点击下方「Start RL Mode」激活</span>
+          </div>
+
+          <!-- Clean Above-the-Fold Stopwatch, 3-State RL Status & Safety Gate Badges -->
+          <div id="rlHeroCard" class="rl-hero hold-paused">
             <div class="rl-hero-top">
               <span id="rlTimerBig" class="rl-timer">0.0 s</span>
               <span id="rlPassBadge" class="mini-pill">目标 ≥10.0 s</span>
             </div>
-            <div id="rlStateDesc" class="rl-state-desc">机械臂已锁定在 Prepare 姿态（定住不动），点击「Start RL Mode」启动策略。</div>
+            <div id="rlGateBadges" class="gate-badges-row">
+              <span id="rlGripGuardPill" class="mini-pill">夹爪护锁 --</span>
+              <span id="rlOptFovPill" class="mini-pill">光学视野 --</span>
+            </div>
+            <div id="rlStateDesc" class="rl-state-desc">⏸ HOLD · 未启动控球（点击下方 Start RL Mode 激活）</div>
             <div id="rlTiltWarn" class="rl-tilt-warn" style="display:none"></div>
             <div id="rlBarWrap" class="rl-bar-wrap" style="display:none">
               <div class="rl-bar-row">
@@ -450,7 +458,7 @@
             </div>
           </div>
 
-          <!-- STRICTLY ONLY TWO RL MODE CONTROLS -->
+          <!-- STRICTLY TWO ABOVE-THE-FOLD PRIMARY RL CONTROLS + 1-CLICK RETURN TO PREPARE -->
           <div class="rl-two-actions">
             <button type="button" id="btnStartRlMode" class="btn btn-hero-emerald">
               <span>▶</span>
@@ -461,6 +469,90 @@
               <span data-i18n="btnCancelRlMode">Cancel RL Mode</span>
             </button>
           </div>
+          <button type="button" id="btnReturnToPrepare" class="btn btn-ghost btn-sm" style="width:100%" title="保持原地定住不断电，切回 Prepare 面板用主臂重新抓拍或调整姿态">
+            ↩ 返回 Prepare（主臂调整 / 重抓拍）
+          </button>
+
+          <!-- Collapsible Spatial Paddle Leveler (collapsed by default; auto-expands only when uncalibrated tilt > 2.5 deg) -->
+          <details id="rlLevelTrimBox" class="level-trim-box" style="display:none">
+            <summary class="lt-head">
+              <span>🏓 调整拍面水平</span>
+              <span id="benchCalibPill" class="mini-pill">未存零位</span>
+            </summary>
+            <div class="lt-body">
+              <div class="lt-step-row">
+                <span class="lt-step-lbl">每次微调幅度</span>
+                <div id="trimStepSeg" class="lt-step-seg" role="group" aria-label="微调步幅">
+                  <button type="button" class="lt-step-btn" data-trim-step="1">精调 1°</button>
+                  <button type="button" class="lt-step-btn active" data-trim-step="2">适中 2°</button>
+                  <button type="button" class="lt-step-btn" data-trim-step="5">粗调 5°</button>
+                </div>
+              </div>
+
+              <div class="lt-dpad" aria-label="按机前操作者视角调整拍面倾斜">
+                <button type="button" class="btn-dpad dpad-up" data-trim-axis="pitch" data-trim-sign="1" title="把球拍前端（拍尖）往上抬高">
+                  <span class="dp-main">▲ 拍尖抬高</span>
+                  <span class="dp-sub">前端往上 · <span data-step-deg>2°</span></span>
+                </button>
+
+                <button type="button" class="btn-dpad dpad-left" data-trim-axis="roll" data-trim-sign="1" title="把机前操作者视角的拍面左侧往下压低（左低右高）">
+                  <span class="dp-main">↙ 左侧压低</span>
+                  <span class="dp-sub">左低右高 · <span data-step-deg>2°</span></span>
+                </button>
+
+                <div class="lt-paddle-ref" title="方向与操作者站在桌前正对球拍的物理左右完全一致：上为拍尖，左为机前左侧，右为机前右侧">
+                  <svg viewBox="0 0 64 70" width="44" height="48" aria-hidden="true">
+                    <rect x="27" y="44" width="10" height="22" rx="3" fill="#d4a373" stroke="#9c6644" stroke-width="1.4"/>
+                    <ellipse cx="32" cy="26" rx="22" ry="20" fill="#ef4444" stroke="#b91c1c" stroke-width="1.6"/>
+                    <line x1="12" y1="36" x2="52" y2="36" stroke="#fde68a" stroke-width="1.6"/>
+                    <text x="32" y="21" text-anchor="middle" font-size="8.5" font-weight="700" fill="#ffffff">拍尖</text>
+                    <text x="32" y="32" text-anchor="middle" font-size="7.5" fill="#fee2e2">机前视角</text>
+                  </svg>
+                  <span class="lt-ref-cap">手腕在下方</span>
+                </div>
+
+                <button type="button" class="btn-dpad dpad-right" data-trim-axis="roll" data-trim-sign="-1" title="把机前操作者视角的拍面右侧往下压低（右低左高）">
+                  <span class="dp-main">↘ 右侧压低</span>
+                  <span class="dp-sub">右低左高 · <span data-step-deg>2°</span></span>
+                </button>
+
+                <button type="button" class="btn-dpad dpad-down" data-trim-axis="pitch" data-trim-sign="-1" title="把球拍前端（拍尖）往下压低（拍尖翘起时点此按钮）">
+                  <span class="dp-main">▼ 拍尖压低</span>
+                  <span class="dp-sub">前端往下 · <span data-step-deg>2°</span></span>
+                </button>
+              </div>
+
+              <div class="lt-actions lt-actions-grid">
+                <button type="button" id="btnSaveAndStartRl" class="btn-trim btn-trim-save-go" data-i18n="btnSaveAndStartRl" title="保存当前水平位为零位并立即启动 RL 控球">🚀 保存零位并立即启动</button>
+                <button type="button" id="btnAutoLevelBallRoll" class="btn-trim btn-trim-autolevel" data-i18n="btnAutoLevelBallRoll" title="放球观察 0.4 秒滚动加速度，自动反推真实重力倾角并一键调平">🎯 放球 0.4s 自动测倾调平</button>
+                <button type="button" id="btnSaveLevelReady" class="btn-trim btn-trim-save" title="记住当前肉眼水平位，以后点 Start RL Mode 将直接回到这个水平姿势">💾 调平后保存为零位</button>
+                <button type="button" id="btnResetLevelReady" class="btn-trim" title="清除已保存的本机水平零位，恢复默认姿势">↺ 恢复默认</button>
+              </div>
+
+              <details class="lt-adv">
+                <summary class="lt-adv-sum">⚙️ 高度微调 (Z) 与视觉球心校零</summary>
+                <div class="lt-adv-body">
+                  <div class="lt-row">
+                    <span class="lt-lbl">整体高度</span>
+                    <div class="lt-btns">
+                      <button type="button" class="btn-trim" data-trim-dz="-5" title="保持拍面倾角不变，整体降低 5mm">▼ 降低 5mm</button>
+                      <button type="button" class="btn-trim" data-trim-dz="5" title="保持拍面倾角不变，整体抬高 5mm">▲ 抬高 5mm</button>
+                    </div>
+                  </div>
+                  <div class="lt-row">
+                    <span class="lt-lbl">视觉球心</span>
+                    <span id="visZeroReadout" class="mono lt-zero-val">(0.0, 0.0)mm</span>
+                    <div class="lt-btns" style="margin-left:auto">
+                      <button type="button" id="btnCalibVisZero" class="btn-trim" title="把白球静止放拍心后点击，消除视觉偏心误差">🎯 放球校零</button>
+                      <button type="button" id="btnResetVisZero" class="btn-trim" title="清零视觉中心偏置">清零</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+
+              <div id="levelTrimEnvHint" class="lt-env-hint ok">✓ 拍面姿态处于 RL 最佳稳球区间（待球态也可直接微调，到位自动重校准）</div>
+            </div>
+          </details>
 
           <!-- SIM-Only Minimal 3D Drag Ball Token (no extra clutter buttons) -->
           <div id="simRlBallDock" class="ball-dock-card" style="display:none">
@@ -482,7 +574,7 @@
 
           <!-- REAL-Only Prompt -->
           <div id="realRlNotice" class="real-rl-note" style="display:none">
-            🤖 点击「Start RL Mode」后轻放实体乒乓球上拍即动；球离拍自动平滑恢复 Prepare 姿态，点击「Cancel RL Mode」恢复定住不动。
+            🤖 点击「Start RL Mode」后执行轻量检测并平滑移至规定 Ready 位姿，状态转为「策略激活」后轻放实体白球即动；球离拍自动归位保持激活。
           </div>
         </section>
       </div>
@@ -585,13 +677,46 @@
         <p id="estopModalDesc" class="modal-desc">
           机械臂已立即中止当前任务并原地定住（HOLD），零坠落风险。请处理现场后选择下一步：
         </p>
+        <label id="estopPaddleChkWrap" class="safety-chk" style="display:none">
+          <input type="checkbox" id="chkEstopPaddleRemoved" />
+          <span id="estopPaddleChkLbl">真机回 REST 确认：请确认已单手取下球拍（Manual/胶带模式全程保持夹爪闭合防撬拍，确认无障碍即可安全收回）</span>
+        </label>
         <label id="estopRealHandChkWrap" class="safety-chk" style="display:none">
           <input type="checkbox" id="chkEstopHandSupport" />
           <span>若选择「断开并卸力」，我确认已单手托稳机械臂与球拍</span>
         </label>
         <div class="modal-btn-col">
           <button type="button" id="btnEstopResume" class="btn btn-emerald">▶ 恢复运行（Go Back）</button>
+          <button type="button" id="btnEstopReturnRest" class="btn btn-primary">🏠 回到 REST 位（防刮桌平滑收回）</button>
           <button type="button" id="btnEstopDisconnect" class="btn btn-danger-outline">⚡ 断开并卸力（返回 Select Mode）</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL 2B: Fault-Hold Protection Modal (Alice-Style Zero-Crash Containment) ================= -->
+  <div id="faultHoldModal" class="modal-backdrop" style="display:none">
+    <div class="modal-card modal-sm">
+      <div class="modal-hd danger">
+        <span id="faultModalTitle" class="modal-title">⚠️ 运行异常 · 机械臂已原地定住</span>
+      </div>
+      <div class="modal-body-pad">
+        <p id="faultModalDesc" class="modal-desc">
+          系统检测到运行异常或安全保护触发，已立即冻结当前姿态并原地定住（HOLD），保持夹爪咬合、零坠落风险。
+        </p>
+        <div id="faultModalTelem" class="fault-telem-box">5V 电压：-- · 最高温度：--</div>
+        <label id="faultPaddleChkWrap" class="safety-chk" style="display:none">
+          <input type="checkbox" id="chkFaultPaddleRemoved" />
+          <span id="faultPaddleChkLbl">真机回 REST 确认：请确认已单手取下球拍（Manual/胶带模式全程保持夹爪闭合防撬拍，确认无障碍即可安全收回）</span>
+        </label>
+        <label id="faultHandChkWrap" class="safety-chk" style="display:none">
+          <input type="checkbox" id="chkFaultHandSupport" />
+          <span>若选择「断开并卸力」，我确认已单手托稳机械臂与球拍</span>
+        </label>
+        <div class="modal-btn-col">
+          <button type="button" id="btnFaultReturnRest" class="btn btn-primary">🏠 回到 REST 位（防刮桌平滑收回）</button>
+          <button type="button" id="btnFaultKeepHold" class="btn btn-emerald">⏸ 保持定住（关闭提示）</button>
+          <button type="button" id="btnFaultDisconnectOff" class="btn btn-danger-outline">⚡ 断开并卸力（返回 Select Mode）</button>
         </div>
       </div>
     </div>
@@ -665,6 +790,7 @@
               <div class="seg-mini">
                 <button type="button" id="btnReplayWrist" class="active">腕部视频</button>
                 <button type="button" id="btnReplayTop" style="display:none">顶摄视频</button>
+                <button type="button" id="btnReplaySide" style="display:none">侧视视频</button>
               </div>
               <div id="replaySpeedBar" class="seg-mini">
                 <button type="button" data-speed="0.25">0.25×</button>

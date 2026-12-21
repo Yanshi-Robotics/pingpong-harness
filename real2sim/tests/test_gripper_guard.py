@@ -32,7 +32,7 @@ def test_gripper_bites_on_handle_stall_and_clamps_deep_command() -> None:
 
     # Paddle handle stops jaw at 12.0% while user squeezes Leader to 0.5% (-11.5% gap)
     out = 0.5
-    for _ in range(6):  # 200 ms > 150 ms engage hold
+    for _ in range(9):  # 300 ms > 250 ms engage hold
         out = guard.filter_command(cmd_pct=0.5, state_pct=12.0, dt_s=dt)
     assert guard.locked
     # Clamped safely to 12.0 - 1.5 = 10.5% instead of 0.5% stall!
@@ -42,29 +42,56 @@ def test_gripper_bites_on_handle_stall_and_clamps_deep_command() -> None:
 def test_gripper_hysteresis_rejects_vibration_and_releases_on_explicit_open() -> None:
     guard = AdaptiveGripperGuard(GripperGuardConfig())
     dt = 1.0 / 30.0
-    for _ in range(6):
+    for _ in range(10):
         guard.filter_command(cmd_pct=2.0, state_pct=12.0, dt_s=dt)
     assert guard.locked
 
-    # Handling vibration (+/-1.5% jitter) and brief +3% command must NOT release
-    for cmd_j, st_j in [(13.0, 11.8), (15.0, 12.2), (11.0, 12.1), (14.5, 11.9)]:
-        out = guard.filter_command(cmd_pct=cmd_j, state_pct=st_j, dt_s=dt)
+    # In HOLD/RL mode (teleop_mode=False), handling vibration and small +2% jitter must NOT release
+    for cmd_j, st_j in [(13.0, 11.8), (14.0, 12.2), (11.0, 12.1), (13.5, 11.9)]:
+        out = guard.filter_command(cmd_pct=cmd_j, state_pct=st_j, dt_s=dt, teleop_mode=False)
         assert guard.locked
         assert out >= 10.5
 
-    # Explicit open command (cmd > state + 4.0%) held for >= 100 ms (4 frames) releases cleanly
+    # Explicit open command (cmd > state + 2.5%) held for >= 60 ms (3 frames) releases cleanly
     out = 0.0
-    for _ in range(4):
-        out = guard.filter_command(cmd_pct=25.0, state_pct=12.0, dt_s=dt)
+    for _ in range(3):
+        out = guard.filter_command(cmd_pct=25.0, state_pct=12.0, dt_s=dt, teleop_mode=False)
     assert not guard.locked
     assert out == 25.0
 
 
-def test_gripper_load_trigger_locks_immediately() -> None:
-    guard = AdaptiveGripperGuard(GripperGuardConfig(load_lock_threshold_pct=15.0))
-    out = guard.filter_command(cmd_pct=5.0, state_pct=12.5, dt_s=1.0 / 30.0, present_load_pct=-18.0)
+def test_gripper_free_air_closing_with_high_pwm_never_locks_and_true_stall_locks() -> None:
+    """STS3215 Present_Load is PWM duty (20-30% during normal free-air closing):
+    1. Moving freely in air (55% -> 0%) with -28% PWM load MUST NEVER false-lock!
+    2. Genuine zero-velocity physical stall against a handle (state=22%, cmd=0%, load=-25%) locks after >=150 ms.
+    3. In teleop_mode=True, opening Leader past the locked jaw unlocks on tick 1 with zero desync!"""
+    guard = AdaptiveGripperGuard(GripperGuardConfig())
+    dt = 1.0 / 30.0
+
+    # 1. Free-air closing from 55% down to 0% with high closing PWM (-28%) -> NEVER locks!
+    for pos in [55.0, 50.0, 44.0, 38.0, 31.0, 24.0, 17.0, 10.0, 4.0, 0.5]:
+        out = guard.filter_command(
+            cmd_pct=0.0, state_pct=pos, dt_s=dt, present_load_pct=-28.0, teleop_mode=True
+        )
+        assert not guard.locked, f"False mid-air lock at pos={pos}%"
+        assert out == 0.0
+
+    # 2. Now simulate hitting a real wooden handle at 22.0% and physically stopping (vel=0, load=-25%)
+    guard.reset()
+    # First tick establishes baseline (never locks on tick 0)
+    assert guard.filter_command(cmd_pct=0.0, state_pct=22.0, dt_s=dt, present_load_pct=-25.0, teleop_mode=True) == 0.0
+    assert not guard.locked
+    # 5 stopped ticks = 166 ms >= 150 ms load_engage_hold_s -> locks cleanly at 22.0 - 1.5 = 20.5%
+    out = 0.0
+    for _ in range(5):
+        out = guard.filter_command(cmd_pct=0.0, state_pct=22.0, dt_s=dt, present_load_pct=-25.0, teleop_mode=True)
     assert guard.locked
-    assert abs(out - 11.0) < 1e-6
+    assert abs(out - 20.5) < 1e-6
+
+    # 3. Operator opens Leader past 22.0 + 2.5 = 24.5% -> instant 1-tick unlock in teleop_mode!
+    out_open = guard.filter_command(cmd_pct=26.0, state_pct=22.0, dt_s=dt, present_load_pct=-5.0, teleop_mode=True)
+    assert not guard.locked
+    assert out_open == 26.0
 
 
 def test_arm_safety_clamps_wrist_flex_step_and_flags_thermal_brownout() -> None:
@@ -141,9 +168,13 @@ def test_wrist_roll_no_wrap_whip_rest_wrist_flex_and_wide_handle_band() -> None:
         "wrist_roll": -174.0, # across +-180 seam -> must step linearly by -10 deg, NOT jump to -174!
         "gripper": 10.0,
     }
-    out, st = guard.filter_action(cmd=cmd, state=state, dt_s=1.0 / 30.0, gripper_load_pct=-18.0)
+    out, st = guard.filter_action(cmd=cmd, state=state, dt_s=1.0 / 30.0, gripper_load_pct=-25.0)
     assert abs(out["wrist_flex"] - 96.0) < 1e-6 and not st.clamped_wrist
     assert abs(out["wrist_roll"] - 164.0) < 1e-6 and "wrist_roll" in st.clamped_step_joints
+    # First tick establishes baseline without false-locking; 5 sustained zero-vel ticks at 32% with -25% load locks!
+    assert st.gripper_locked is False
+    for _ in range(5):
+        out, st = guard.filter_action(cmd=cmd, state=state, dt_s=1.0 / 30.0, gripper_load_pct=-25.0)
     assert st.gripper_locked is True and abs(out["gripper"] - 30.5) < 1e-6
 
     # Pushing deeper past resting 96.0 deg must still be blocked

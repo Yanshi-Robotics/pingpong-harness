@@ -30,9 +30,10 @@ from rl_v2.harness.state_machine import HarnessMode
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_version_lineage_is_0_7_0():
-    assert APP_VERSION == "0.7.0"
+def test_version_lineage_is_0_8_0():
+    assert APP_VERSION == "0.8.0"
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [0.8.0]" in changelog
     assert "## [0.7.0]" in changelog
     assert "## [0.4.0]" in changelog
     assert "## [0.3.1]" in changelog
@@ -97,14 +98,24 @@ def test_vla_button_disabled_in_html_and_readme_has_state_machine():
     html = (REPO_ROOT / "rl_v2/harness/static/index.html").read_text(encoding="utf-8")
     assert 'id="btnPrepVla"' in html
     assert "disabled" in html.split('id="btnPrepVla"')[1].split(">")[0]
-    assert 'id="btnLockLiftReady"' in html
+    assert 'id="btnPrepTeleop"' in html
+    assert 'id="stateTreeBar"' in html
+    assert 'id="stGraspPill"' in html
+    assert 'id="stPolicyPill"' in html
+    assert 'id="btnReturnToPrepare"' in html
     assert 'id="btnRlTaskBalance"' in html
     assert 'id="btnRlTaskJuggle"' in html
+    assert 'id="obsCamCol"' in html
+    assert 'id="imgTopObs"' in html
+    assert 'id="imgSideObs"' in html
+    assert 'id="btnToggleObsCams"' in html
+    assert 'id="btnReplaySide"' in html
+    assert 'id="topCamPip"' not in html
 
     readme_zh = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     readme_en = (REPO_ROOT / "README_EN.md").read_text(encoding="utf-8")
-    assert "完整状态机与交互流程" in readme_zh and "```mermaid" in readme_zh and "Lock & Lift to Ready" in readme_zh
-    assert "Complete State Machine & Interaction Flow" in readme_en and "```mermaid" in readme_en
+    assert "完整状态机与交互流程" in readme_zh and "```mermaid" in readme_zh and "Finish Preparation" in readme_zh and "策略激活" in readme_zh
+    assert "Complete State Machine & Interaction Flow" in readme_en and "```mermaid" in readme_en and "Finish Preparation" in readme_en
 
 
 def test_lift_to_ready_and_taped_retract_keep_gripper_closed():
@@ -203,12 +214,12 @@ def test_balance_first_juggle_supervisor_transitions():
     assert out.tap_count == 2 and out.phase == "rescue_balance"
 
 
-def test_sim_manual_unpowered_prepare_to_lock_and_lift_e2e(tmp_path):
+def test_sim_unified_teleop_prepare_to_rl_mode_e2e(tmp_path):
+    """Default Teleop Prepare starts unpowered -> Prepare (teleop) -> Finish Preparation (HOLD) -> RL Mode + Juggle gating."""
     cfg = HarnessConfig(
         mode="sim",
-        prepare_method="manual",
         sim_start_pose="rest",
-        session_dir=tmp_path / "sim_manual_v040",
+        session_dir=tmp_path / "sim_teleop_v070",
         leader_port="",
     )
     backend = SimHarnessBackend(cfg)
@@ -216,30 +227,36 @@ def test_sim_manual_unpowered_prepare_to_lock_and_lift_e2e(tmp_path):
     try:
         assert backend.ready_evt.wait(timeout=15.0)
         st0 = backend.get_snapshot()
-        # Manual mode MUST start strictly unpowered (Torque OFF)!
-        assert st0["prepare_method"] == "manual"
-        assert st0["torque_enabled"] is False
-        assert st0["mode"] == "IDLE"
-        assert st0["can_lock_and_lift"] is True
+        # Unified Teleop Prepare starts at REST with orthogonal state tree (NO_PADDLE + INACTIVE)
+        assert st0["prepare_method"] == "teleop"
+        assert st0["sim_paddle_grasped"] is False
+        assert st0["paddle_grasp_state"] == "NO_PADDLE"
+        assert st0["policy_activation_state"] == "INACTIVE"
 
         # Reject VLA placeholder cleanly
         r_vla = backend.enqueue_command("set_prepare_method", {"method": "vla"})
         assert r_vla["ok"] is False
 
-        # Trigger Lock & Lift to Ready -> energizes cleanly, mounts paddle, lifts to RL Mode!
-        r_lift = backend.enqueue_command("lock_and_lift_to_ready", {})
-        assert r_lift["ok"] is True
+        # Start Teleop + quick grasp -> Finish Preparation -> HOLD in RL Mode
+        assert backend.enqueue_command("teleop", {})["ok"] is True
+        assert backend.enqueue_command("sim_quick_grasp_ready", {})["ok"] is True
+        time.sleep(0.25)
+        st_g = backend.get_snapshot()
+        assert st_g["sim_paddle_grasped"] is True
+        assert st_g["paddle_grasp_state"] == "GRASPED"
 
-        # Wait up to 15s for smooth 24 deg/s anti-scrape lift to reach RL Mode
-        t_end = time.time() + 15.0
+        r_fin = backend.enqueue_command("complete_prepare", {})
+        assert r_fin["ok"] is True
+
+        t_end = time.time() + 5.0
         st = backend.get_snapshot()
         while time.time() < t_end:
             st = backend.get_snapshot()
             if st["workflow_stage"] == "rl" and st["mode"] == "HOLD":
                 break
-            time.sleep(0.1)
+            time.sleep(0.05)
         assert st["workflow_stage"] == "rl" and st["mode"] == "HOLD" and st["torque_enabled"] is True
-        assert st["sim_paddle_grasped"] is True
+        assert st["policy_activation_state"] == "INACTIVE"
 
         # Dual RL Mode gating: switching to juggle requires tape confirmation (and juggle policy)
         r_jug = backend.enqueue_command("set_rl_task_mode", {"task_mode": "juggle"})
@@ -250,5 +267,127 @@ def test_sim_manual_unpowered_prepare_to_lock_and_lift_e2e(tmp_path):
         assert st_j["can_start_rl_mode"] is False  # tape unconfirmed (and/or policy not loaded)
         r_start_blocked = backend.enqueue_command("start_rl_mode", {})
         assert r_start_blocked["ok"] is False
+    finally:
+        backend.stop()
+
+
+def test_auto_level_ball_roll_achieves_sub_half_degree_residual_in_mujoco(tmp_path):
+    """v0.8.0 Ball-Roll One-Click Level Wizard:
+    From an uncalibrated ~5 deg diagonal paddle tilt in HOLD, rolling a ball for 0.40 s and fitting
+    quadratic gravity acceleration via rendered camera perception must level the MuJoCo paddle to < 0.5 deg!"""
+    cfg = HarnessConfig(
+        mode="sim",
+        sim_start_pose="ready",
+        session_dir=tmp_path / "sim_ball_roll_wizard",
+        leader_port="",
+    )
+    backend = SimHarnessBackend(cfg)
+    backend.start()
+    try:
+        assert backend.ready_evt.wait(timeout=15.0)
+        assert backend.enqueue_command("teleop", {})["ok"] is True
+        assert backend.enqueue_command("sim_quick_grasp_ready", {})["ok"] is True
+        time.sleep(0.20)
+        assert backend.enqueue_command("complete_prepare", {"skip_auto_level": True})["ok"] is True
+        time.sleep(0.15)
+
+        # Inject a known +3.8 deg pitch, -3.2 deg roll uncalibrated tilt (~5.0 deg total tilt)
+        assert backend.enqueue_command("level_trim", {"dpitch_deg": 3.8, "droll_deg": -3.2})["ok"] is True
+        dl_ramp1 = time.time() + 4.0
+        while time.time() < dl_ramp1 and len(backend._ramp_queue) > 0:
+            time.sleep(0.04)
+        time.sleep(0.35)
+        st_tilted = backend.get_snapshot()
+        assert st_tilted["blade_fk"] is not None
+        assert float(st_tilted["blade_fk"]["total_tilt_deg"]) >= 4.0
+
+        # Gently place ball near center and invoke 0.40 s Ball-Roll Level Wizard
+        assert backend.enqueue_command(
+            "sim_drop_ball",
+            {"u_mm": 0.0, "w_mm": 0.0, "height_mm": 2.0, "speed_mps": 0.0},
+        )["ok"] is True
+        time.sleep(0.08)
+        r_wiz = backend.enqueue_command("auto_level_ball_roll", {"duration_s": 0.40})
+        assert r_wiz["ok"] is True
+
+        deadline = time.time() + 4.0
+        st_done = {}
+        while time.time() < deadline:
+            st_done = backend.get_snapshot()
+            if st_done.get("auto_level_ball_roll", {}).get("done") is True:
+                break
+            time.sleep(0.05)
+        assert st_done.get("auto_level_ball_roll", {}).get("done") is True
+        assert backend.enqueue_command("sim_remove_ball", {})["ok"] is True
+        # Wait for smooth cosine trim ramp + MuJoCo gravity settle
+        dl_ramp2 = time.time() + 4.0
+        while time.time() < dl_ramp2 and len(backend._ramp_queue) > 0:
+            time.sleep(0.04)
+        time.sleep(0.45)
+        st_leveled = backend.get_snapshot()
+        residual_tilt = float(st_leveled["blade_fk"]["total_tilt_deg"])
+        assert residual_tilt < 0.50, f"Expected residual tilt < 0.50 deg after 0.4s ball-roll wizard, got {residual_tilt:.2f} deg"
+    finally:
+        backend.stop()
+
+
+def test_smooth_task_juggle_default_selector_and_3d_stereo_wiring(tmp_path):
+    """v0.8.0 Operational 5-Phase Juggle (`smooth_task_juggle`) & Top+Side 3D Stereo Triangulation."""
+    cfg = HarnessConfig(
+        mode="sim",
+        sim_start_pose="ready",
+        session_dir=tmp_path / "sim_op_juggle_stereo",
+        leader_port="",
+        sag_cal_s=0.06,
+    )
+    backend = SimHarnessBackend(cfg)
+    backend.start()
+    try:
+        assert backend.ready_evt.wait(timeout=15.0)
+        st0 = backend.get_snapshot()
+        assert st0["active_juggle_policy"] == "smooth_task_juggle"
+        assert st0["juggle_policies"][0]["key"] == "smooth_task_juggle"
+        assert st0["juggle_policy_available"] is True
+        assert st0["stereo_3d"]["calibrated"] is True
+
+        assert backend.enqueue_command("teleop", {})["ok"] is True
+        assert backend.enqueue_command("sim_quick_grasp_ready", {})["ok"] is True
+        time.sleep(0.15)
+        assert backend.enqueue_command("complete_prepare", {})["ok"] is True
+        time.sleep(0.20)
+
+        assert backend.enqueue_command("set_rl_task_mode", {"task_mode": "juggle"})["ok"] is True
+        assert backend.enqueue_command("set_juggle_sensor_mode", {"sensor_mode": "wrist_top_fusion"})["ok"] is True
+        assert backend.enqueue_command("confirm_juggle_tape", {"confirmed": True})["ok"] is True
+        assert backend.enqueue_command("select_juggle_policy", {"key": "smooth_task_juggle"})["ok"] is True
+        assert backend.enqueue_command("start_rl_mode", {})["ok"] is True
+
+        deadline_arm = time.time() + 4.0
+        while time.time() < deadline_arm:
+            if backend.get_snapshot().get("mode") == "RL_ARMED" and backend.get_snapshot().get("policy_activation_state") == "ACTIVE":
+                break
+            time.sleep(0.04)
+        assert backend.get_snapshot()["mode"] == "RL_ARMED"
+
+        assert backend.enqueue_command("sim_drop_ball", {"u_mm": 0.0, "w_mm": 0.0, "height_mm": 40.0})["ok"] is True
+        valid_phases = {"armed", "soft_catch", "balance_lock", "pop_launch", "rhythm_juggle"}
+        deadline_act = time.time() + 4.5
+        st_act = {}
+        while time.time() < deadline_act:
+            st_act = backend.get_snapshot()
+            js = st_act.get("juggle_status", {})
+            if (
+                st_act.get("mode") == "RL_ACTIVE"
+                and st_act.get("stereo_3d", {}).get("triangulated")
+                and js.get("phase") in valid_phases
+                and int(js.get("tap_count", 0)) >= 1
+            ):
+                break
+            time.sleep(0.04)
+        assert st_act["mode"] == "RL_ACTIVE"
+        assert st_act["stereo_3d"]["triangulated"] is True
+        assert st_act["juggle_status"]["controller"] == "smooth_task_juggle"
+        assert st_act["juggle_status"]["phase"] in valid_phases
+        assert int(st_act["juggle_status"]["tap_count"]) >= 1
     finally:
         backend.stop()

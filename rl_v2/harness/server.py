@@ -28,7 +28,7 @@ _MIME_TYPES = {
 }
 
 _RUN_TELEM_RE = re.compile(r"^/api/runs/(\d+)/telemetry$")
-_RUN_VIDEO_RE = re.compile(r"^/api/runs/(\d+)/video/(wrist|top)$")
+_RUN_VIDEO_RE = re.compile(r"^/api/runs/(\d+)/video/(wrist|top|side)$")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 
@@ -166,6 +166,17 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             return
 
     def do_GET(self) -> None:
+        try:
+            self._handle_get()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:
+            try:
+                self._send_json({"ok": False, "error": f"Internal GET error: {type(exc).__name__}: {exc}"}, status=500)
+            except Exception:
+                return
+
+    def _handle_get(self) -> None:
         srv: HarnessHTTPServer = self.server  # type: ignore[assignment]
         path = urlparse(self.path).path
 
@@ -228,15 +239,29 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         if path == "/stream/top":
             self._stream_mjpeg("top", fps=12.0)
             return
+        if path == "/stream/side":
+            self._stream_mjpeg("side", fps=10.0)
+            return
         if path.startswith("/snap/"):
             stream_name = path.split("/snap/", 1)[1]
-            if stream_name in ("wrist", "mujoco", "top"):
+            if stream_name in ("wrist", "mujoco", "top", "side"):
                 self._send_bytes(srv.controller.get_jpeg(stream_name), "image/jpeg")
                 return
 
         self._send_json({"error": f"Not found: {path}"}, status=404)
 
     def do_POST(self) -> None:
+        try:
+            self._handle_post()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:
+            try:
+                self._send_json({"ok": False, "msg": f"请求处理异常 ({type(exc).__name__}): {exc}"}, status=500)
+            except Exception:
+                return
+
+    def _handle_post(self) -> None:
         srv: HarnessHTTPServer = self.server  # type: ignore[assignment]
         path = urlparse(self.path).path
         try:

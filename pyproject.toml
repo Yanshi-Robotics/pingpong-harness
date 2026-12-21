@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pingpong-harness"
-version = "0.7.0"
+version = "0.8.0"
 description = "SO-101 5V Ping-Pong RL Sim2Real stack, Real2Sim calibration, and interactive Web Test Harness (YINHE CN-2 CS direct grasp)."
 readme = "README.md"
 license = { text = "Apache-2.0" }

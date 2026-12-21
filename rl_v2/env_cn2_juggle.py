@@ -105,13 +105,34 @@ class CN2JuggleEnv(gym.Env):
         fixed_start_mode: str | None = None,  # None | "rest" | "drop"
         fixed_solref: tuple[float, float] | None = None,
         eval_bg_preset: str | None = None,
+        use_xml_timestep: bool = False,  # V6: True uses 960 Hz XML timestep; False keeps JUGGLE_DT_S=0.001 invariant
+        control_space: str = "legacy_joint_5dof",  # V6: "legacy_joint_5dof" | "task_juggle_4d_residual"
+        action_lpf_alpha: float = 1.0,
+        lock_latency_dr: bool = False,
+        wrist_frustum_clip: bool = False,
+        async_vis_hz_range: tuple[float, float] | None = None,
+        back_emf_omega_nl_rad_s: float | None = None,
         light_model: bool | None = None,
         scene_xml: Path = SCENE_V2,
         config_json: Path = CN2_CONFIG,
         seed: int | None = None,
     ):
         assert obs_mode in ("controller", "dualcam", "oracle", "image")
+        assert control_space in ("legacy_joint_5dof", "task_juggle_4d_residual")
         self.obs_mode = obs_mode
+        self.control_space = str(control_space)
+        self._is_v6_task_juggle = self.control_space == "task_juggle_4d_residual"
+        self.action_lpf_alpha = float(np.clip(action_lpf_alpha, 1e-3, 1.0))
+        self.lock_latency_dr = bool(lock_latency_dr or self._is_v6_task_juggle)
+        self.wrist_frustum_clip = bool(wrist_frustum_clip)
+        self.async_vis_hz_range = (
+            None
+            if async_vis_hz_range is None
+            else (max(5.0, float(async_vis_hz_range[0])), max(5.0, float(async_vis_hz_range[1])))
+        )
+        self.back_emf_omega_nl_rad_s = (
+            None if back_emf_omega_nl_rad_s is None else float(max(0.2, back_emf_omega_nl_rad_s))
+        )
         self.image_hw = image_hw
         self.max_steps = int(max_steps)
         self.action_scale = float(action_scale)
@@ -133,9 +154,15 @@ class CN2JuggleEnv(gym.Env):
 
         use_light = (obs_mode == "controller") if light_model is None else bool(light_model)
         self.m = CN2DirectGraspEnv._load_model(scene_xml, light=use_light)
-        self.m.opt.timestep = JUGGLE_DT_S
+        if not bool(use_xml_timestep):
+            self.m.opt.timestep = JUGGLE_DT_S
+            self.n_substeps = JUGGLE_SUBSTEPS
+        else:
+            if float(self.m.opt.timestep) > 1.0 / 480.0 + 1e-6:
+                self.m.opt.timestep = JUGGLE_DT_S
+            self.n_substeps = max(1, int(round((1.0 / 30.0) / float(self.m.opt.timestep))))
+        self._ctrl_dt_s = float(self.m.opt.timestep) * float(self.n_substeps)
         self.d = mujoco.MjData(self.m)
-        self.n_substeps = JUGGLE_SUBSTEPS
 
         self.q_adr = np.array([self.m.joint(j).qposadr[0] for j in ARM_JOINTS], dtype=np.int32)
         self.v_adr = np.array([self.m.joint(j).dofadr[0] for j in ARM_JOINTS], dtype=np.int32)
@@ -201,9 +228,12 @@ class CN2JuggleEnv(gym.Env):
         self._img_aug = (1.0, 0.0, 0.0)
         self._glare_blob = None
 
-        self.action_space = spaces.Box(-1.0, 1.0, (5,), np.float32)
+        self.act_dim = 4 if self._is_v6_task_juggle else 5
+        self.critic_obs_dim = JUGGLE_ORACLE_OBS_DIM
+        self.action_space = spaces.Box(-1.0, 1.0, (self.act_dim,), np.float32)
         if obs_mode == "controller":
-            self.observation_space = spaces.Box(-np.inf, np.inf, (JUGGLE_OBS_DIM,), np.float32)
+            c_dim = 24 if self._is_v6_task_juggle else JUGGLE_OBS_DIM
+            self.observation_space = spaces.Box(-np.inf, np.inf, (c_dim,), np.float32)
         elif obs_mode == "dualcam":
             self.observation_space = spaces.Box(-np.inf, np.inf, (JUGGLE_DUALCAM_OBS_DIM,), np.float32)
         elif obs_mode == "oracle":
@@ -223,10 +253,17 @@ class CN2JuggleEnv(gym.Env):
         self._deadband_rad = 0.0
         self._rail_sag_gain = 0.0
         self._q_target = self.nominal_home_q.copy()
+        self._q_home_target = self.nominal_home_q.copy()
         self._q_cmd_applied = self.nominal_home_q.copy()
-        self._prev_action = np.zeros(5, dtype=np.float64)
+        self._prev_action = np.zeros(self.act_dim, dtype=np.float64)
+        self._a_lpf = np.zeros(self.act_dim, dtype=np.float64)
         self._hist = np.zeros((self.act_hist, 5), dtype=np.float64)
         self._delay_buf: list[np.ndarray] = []
+        self._q_cmd_delay_buf: list[np.ndarray] = []
+        self._v6_juggle_ctrl: Any = None
+        self._ep_vis_hz: float = 30.0
+        self._vis_phase_acc: float = 0.0
+        self._ticks_since_fresh: int = 0
         self._last_seen_uv = np.zeros(2, dtype=np.float64)
         self._last_seen_vuv = np.zeros(2, dtype=np.float64)
         self._vis_now = True
@@ -339,9 +376,13 @@ class CN2JuggleEnv(gym.Env):
         self._deadband_rad = math.radians(float(r.uniform(0.0, 0.30) * s))
         self._rail_sag_gain = float(r.uniform(0.0, 0.05) * s)
 
-        # 3. Latency DR (0..2 steps)
-        eff_min = int(round(self.min_latency * s))
-        eff_max = max(eff_min, int(round(self.min_latency + (self.max_latency - self.min_latency) * s)))
+        # 3. Latency DR (0..2 steps; locked when lock_latency_dr=True)
+        if self.lock_latency_dr:
+            eff_min = self.min_latency
+            eff_max = max(eff_min, self.max_latency)
+        else:
+            eff_min = int(round(self.min_latency * s))
+            eff_max = max(eff_min, int(round(self.min_latency + (self.max_latency - self.min_latency) * s)))
         self._action_delay = int(r.integers(eff_min, eff_max + 1))
 
         # 4. Ball mass, friction & strictly passive rubber restitution DR (e_eff in [0.52, 0.78])
@@ -495,6 +536,7 @@ class CN2JuggleEnv(gym.Env):
         kp_cur = np.maximum(m.actuator_gainprm[self.act_ids, 0], 1.0)
         q_sag_bias = np.clip(tau_bias / kp_cur, -0.18, 0.18)
         self._q_target = np.clip(q0 + q_sag_bias, self.q_lo, self.q_hi)
+        self._q_home_target = self._q_target.copy()
         self._q_cmd_applied = self._q_target.copy()
         d.ctrl[self.act_ids] = self._q_target
         mujoco.mj_forward(m, d)
@@ -545,11 +587,20 @@ class CN2JuggleEnv(gym.Env):
         self._apex_history_cm = []
         self._elbow_sat_steps = 0
         self._wrist_clip_steps = 0
-        self._prev_action = np.zeros(5, dtype=np.float64)
+        self._prev_action = np.zeros(self.act_dim, dtype=np.float64)
+        self._a_lpf = np.zeros(self.act_dim, dtype=np.float64)
         self._hist = np.zeros((self.act_hist, 5), dtype=np.float64)
         self._bal_hist = np.zeros((4, 5), dtype=np.float64)
         self._delay_buf = [np.zeros(5, dtype=np.float64) for _ in range(self._action_delay)]
+        self._q_cmd_delay_buf = [self._q_home_target.copy() for _ in range(self._action_delay)]
         self._fd.reset()
+        if self.async_vis_hz_range is not None:
+            hz_lo, hz_hi = self.async_vis_hz_range
+            self._ep_vis_hz = float(r.uniform(min(hz_lo, hz_hi), max(hz_lo, hz_hi))) if self.domain_rand else float(hz_lo)
+        else:
+            self._ep_vis_hz = 30.0
+        self._vis_phase_acc = 0.0
+        self._ticks_since_fresh = 0
         self._last_seen_uv = np.array([u_off / self.blade_radius, w_off / self.blade_radius], dtype=np.float64)
         self._last_seen_vuv = np.zeros(2, dtype=np.float64)
         self._bal_obs_4d = np.r_[self._last_seen_uv, self._last_seen_vuv]
@@ -564,20 +615,73 @@ class CN2JuggleEnv(gym.Env):
             "gain": 1.0 + r.uniform(-0.07, 0.07, 2) * k,
             "par_w": float(r.uniform(1.60, 2.70)),
             "par_u": float(r.uniform(-0.15, 0.15)),
-            # Real wrist camera FOV cutoff: 0 px above ~3.5-4.0 cm!
             "h_occl": float(r.uniform(0.028, 0.039)) if self.domain_rand else 0.035,
         }
-        self._update_vision_memory(allow_drop=False)
-        return self._obs(), self._info()
+        self._update_vision_memory(allow_drop=False, force_capture=True)
+        if self._is_v6_task_juggle:
+            from rl_v2.harness.juggle_supervisor import UnifiedOperationalJuggleController
 
-    def _update_vision_memory(self, allow_drop: bool = True) -> None:
+            if self._v6_juggle_ctrl is None:
+                self._v6_juggle_ctrl = UnifiedOperationalJuggleController()
+            self._v6_juggle_ctrl.reset(
+                q_ctrl0_deg=np.rad2deg(self._q_home_target),
+                q_meas0_deg=np.rad2deg(self.ep_home_q),
+                start_phase="armed",
+            )
+            self._v6_juggle_ctrl.mapper.calibrate_from_mujoco(
+                m,
+                d,
+                blade_site=self.blade_site,
+                q_adr=self.q_adr,
+                v_adr=self.v_adr,
+                q_ctrl0_rad=self._q_home_target,
+                q_meas0_rad=self.ep_home_q,
+            )
+        return self._obs(), self._info(critic_obs=self.oracle_obs_33())
+
+    def project_ball_to_wrist_pixel(self) -> tuple[float, float, float]:
+        """Project 3D ball center into MuJoCo `wrist` camera pixel coordinates `(x_px, y_px, z_forward_m)`."""
+        cam_pos = self.d.cam_xpos[self.cam_id]
+        cam_R = self.d.cam_xmat[self.cam_id].reshape(3, 3)
+        p_cam = cam_R.T @ (self.d.xpos[self.ball_body] - cam_pos)
+        z_fwd = float(-p_cam[2])
+        if z_fwd <= 0.010:
+            return -1.0, -1.0, z_fwd
+        h_px, w_px = float(self.image_hw[0]), float(self.image_hw[1])
+        fovy_rad = math.radians(float(self.m.cam_fovy[self.cam_id]))
+        fy = 0.5 * h_px / math.tan(0.5 * fovy_rad)
+        x_px = 0.5 * w_px + fy * (float(p_cam[0]) / z_fwd)
+        y_px = 0.5 * h_px - fy * (float(p_cam[1]) / z_fwd)
+        return x_px, y_px, z_fwd
+
+    def _check_wrist_frustum_visible(self) -> bool:
+        x_px, y_px, z_fwd = self.project_ball_to_wrist_pixel()
+        h_px, w_px = float(self.image_hw[0]), float(self.image_hw[1])
+        return (z_fwd > 0.010) and (0.0 <= x_px < w_px) and (4.0 <= y_px < h_px)
+
+    def _update_vision_memory(self, allow_drop: bool = True, *, force_capture: bool = False) -> None:
         """Simulate single wrist-camera visibility + blind-flight freeze matching BalanceFirstJuggleSupervisor."""
+        if (not force_capture) and self.async_vis_hz_range is not None:
+            self._ticks_since_fresh += 1
+            self._vis_phase_acc += self._ep_vis_hz / 30.0
+            if self._vis_phase_acc < 1.0 - 1e-9:
+                if not self._vis_now:
+                    self._t_blind_s += self._ctrl_dt_s
+                return
+            self._vis_phase_acc -= math.floor(self._vis_phase_acc + 1e-9)
+            dt_vis = max(self._ctrl_dt_s, self._ticks_since_fresh * self._ctrl_dt_s)
+            self._ticks_since_fresh = 0
+        else:
+            dt_vis = self._ctrl_dt_s
+
         u, w, h, _ = self.ball_in_blade()
         h_gap = max(0.0, h - self.ball_radius)
         b = self._bn
-        # Effective top-of-frame occlusion ceiling tightens slightly when ball is near far tip (+w)
-        h_occl_eff = max(0.018, b["h_occl"] - max(0.0, w) * 0.25)
-        blind_by_height = h_gap > h_occl_eff
+        if self.wrist_frustum_clip:
+            blind_by_height = not self._check_wrist_frustum_visible()
+        else:
+            h_occl_eff = max(0.018, b["h_occl"] - max(0.0, w) * 0.25)
+            blind_by_height = h_gap > h_occl_eff
         blind_by_drop = (
             allow_drop
             and self.ball_drop_prob > 0.0
@@ -587,9 +691,8 @@ class CN2JuggleEnv(gym.Env):
         self._vis_now = vis_ok
 
         if not vis_ok:
-            # Exact match to BalanceFirstJuggleSupervisor: freeze last_seen_uv/vuv and count blind time!
             self._bal_obs_4d = self._fd.update(np.zeros(2), visible=False)
-            self._t_blind_s += JUGGLE_CTRL_DT_S
+            self._t_blind_s += self._ctrl_dt_s
             return
 
         if self.ball_noise > 0.0:
@@ -603,27 +706,56 @@ class CN2JuggleEnv(gym.Env):
             )
         else:
             p = np.array([u / self.blade_radius, w / self.blade_radius], dtype=np.float64)
-        b_obs = self._fd.update(p, visible=True)
+        b_obs = self._fd.update(p, visible=True, dt=dt_vis if self.async_vis_hz_range is not None else None)
         self._bal_obs_4d = b_obs.copy()
         self._last_seen_uv = b_obs[:2].copy()
         self._last_seen_vuv = b_obs[2:4].copy()
         self._t_blind_s = 0.0
 
     def step(self, action):
-        a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-        if self._ctrl_bal is not None:
-            q_off_b = (self.d.qpos[self.q_adr] - self.ep_home_q) / 0.2
-            qd_b = self.d.qvel[self.v_adr] * 0.1
-            obs_34 = np.concatenate([self._bal_obs_4d, q_off_b, qd_b, self._bal_hist.ravel()]).astype(np.float32)
-            a_bal = np.clip(controller_action_v2(self._ctrl_bal, obs_34), -1.0, 1.0)
-            self._bal_hist = np.roll(self._bal_hist, 1, axis=0)
-            self._bal_hist[0] = a_bal
-            dq_cmd = 0.04 * a_bal + 0.06 * a
+        a_raw = np.clip(np.asarray(action, dtype=np.float64).ravel()[: self.act_dim], -1.0, 1.0)
+        if self.action_lpf_alpha < 1.0:
+            self._a_lpf = (1.0 - self.action_lpf_alpha) * self._a_lpf + self.action_lpf_alpha * a_raw
+            a = self._a_lpf.copy()
         else:
-            dq_cmd = a * self.action_scale
-        self._delay_buf.append(dq_cmd)
-        dq_applied = self._delay_buf.pop(0)
-        q_unclipped = self._q_target + dq_applied
+            self._a_lpf = a_raw.copy()
+            a = a_raw.copy()
+
+        a_hist_5 = np.zeros(5, dtype=np.float64)
+        if self._is_v6_task_juggle:
+            if len(self._q_cmd_delay_buf) != self._action_delay:
+                self._q_cmd_delay_buf = [self._q_target.copy() for _ in range(self._action_delay)]
+            uj_res = self._v6_juggle_ctrl.step_joints(
+                dt_s=self._ctrl_dt_s,
+                q_meas_deg=np.rad2deg(self.d.qpos[self.q_adr]),
+                qd_meas_deg_s=np.rad2deg(self.d.qvel[self.v_adr]),
+                ball_visible=bool(self._vis_now),
+                u_m=float(self._last_seen_uv[0]) * self.blade_radius,
+                w_m=float(self._last_seen_uv[1]) * self.blade_radius,
+                vu_mps=float(self._last_seen_vuv[0]) * 0.5,
+                vw_mps=float(self._last_seen_vuv[1]) * 0.5,
+                residual_4d=a,
+            )
+            q_cmd_now = np.clip(np.deg2rad(uj_res.q_target_deg), self.q_lo, self.q_hi)
+            # Combine base operational automaton + 4-D RL residual BEFORE _q_cmd_delay_buf!
+            self._q_cmd_delay_buf.append(q_cmd_now)
+            q_unclipped = self._q_cmd_delay_buf.pop(0)
+            a_hist_5[:4] = a
+        else:
+            if self._ctrl_bal is not None:
+                q_off_b = (self.d.qpos[self.q_adr] - self.ep_home_q) / 0.2
+                qd_b = self.d.qvel[self.v_adr] * 0.1
+                obs_34 = np.concatenate([self._bal_obs_4d, q_off_b, qd_b, self._bal_hist.ravel()]).astype(np.float32)
+                a_bal = np.clip(controller_action_v2(self._ctrl_bal, obs_34), -1.0, 1.0)
+                self._bal_hist = np.roll(self._bal_hist, 1, axis=0)
+                self._bal_hist[0] = a_bal
+                dq_cmd = 0.04 * a_bal + 0.06 * a
+            else:
+                dq_cmd = a * self.action_scale
+            self._delay_buf.append(dq_cmd)
+            dq_applied = self._delay_buf.pop(0)
+            q_unclipped = self._q_target + dq_applied
+            a_hist_5 = a.copy()
         self._q_target = np.clip(q_unclipped, self.q_lo, self.q_hi)
         if q_unclipped[3] >= self.q_hi[3] - 1e-3 or q_unclipped[3] <= self.q_lo[3] + 1e-3:
             self._wrist_clip_steps += 1
@@ -655,7 +787,15 @@ class CN2JuggleEnv(gym.Env):
         peak_elbow_ratio = 0.0
         max_h_gap_tick = 0.0
         min_h_gap_tick = 1e9
+        use_bemf = self.back_emf_omega_nl_rad_s is not None and self.back_emf_omega_nl_rad_s > 0.1
+        omega_nl = float(self.back_emf_omega_nl_rad_s or 4.4)
         for _ in range(self.n_substeps):
+            if use_bemf:
+                qd_sub = self.d.qvel[self.v_adr]
+                aid_scale = np.clip(1.0 - np.abs(qd_sub) / omega_nl, 0.08, 1.0)
+                cap = self._torque_cap_nm
+                self.m.actuator_forcerange[self.act_ids, 0] = np.where(qd_sub < -1e-4, -cap * aid_scale, -cap)
+                self.m.actuator_forcerange[self.act_ids, 1] = np.where(qd_sub > 1e-4, cap * aid_scale, cap)
             mujoco.mj_step(self.m, self.d)
             e_ratio = abs(float(self.d.actuator_force[self.act_ids[2]])) / max(1e-3, self._torque_cap_nm)
             if e_ratio > peak_elbow_ratio:
@@ -670,6 +810,9 @@ class CN2JuggleEnv(gym.Env):
                 max_h_gap_tick = hg_sub
             if hg_sub < min_h_gap_tick:
                 min_h_gap_tick = hg_sub
+        if use_bemf:
+            self.m.actuator_forcerange[self.act_ids, 0] = -self._torque_cap_nm
+            self.m.actuator_forcerange[self.act_ids, 1] = self._torque_cap_nm
         if sat_hit:
             self._elbow_sat_steps += 1
         self.t += 1
@@ -769,7 +912,7 @@ class CN2JuggleEnv(gym.Env):
         self._update_vision_memory(allow_drop=True)
         self._prev_action = a
         self._hist = np.roll(self._hist, 1, axis=0)
-        self._hist[0] = a
+        self._hist[0] = a_hist_5
 
         # Termination checks (pure physical drop/oob only — no stall-suicide distortion!)
         low_off = (h_gap < 0.035) and (not point_on_cn2_blade_mm(u * 1000.0, w * 1000.0, margin_mm=10.0))
@@ -805,6 +948,7 @@ class CN2JuggleEnv(gym.Env):
             torque_cap_nm=float(self._torque_cap_nm),
             elbow_sat_ratio=self._elbow_sat_steps / max(1, self.t),
             wrist_clip_ratio=self._wrist_clip_steps / max(1, self.t),
+            critic_obs=self.oracle_obs_33(),
         )
 
     def render_wrist_rgb(self) -> np.ndarray:
@@ -898,13 +1042,36 @@ class CN2JuggleEnv(gym.Env):
                 q_off,  # 5
                 qd,  # 5
                 q_err,  # 5
-                self._prev_action,  # 5
+                self._hist[0],  # 5
+            ]
+        ).astype(np.float32)
+
+    def privileged_critic_obs(self) -> np.ndarray:
+        """Return 33-D zero-delay ground-truth privileged critic observation."""
+        return self.oracle_obs_33()
+
+    def controller_obs_24_task(self) -> np.ndarray:
+        """24-D operational-space observation for 4-D task-space juggle residual RL."""
+        q_off = (self.d.qpos[self.q_adr] - self.ep_home_q) / 0.25
+        qd = self.d.qvel[self.v_adr] * 0.10
+        ang = 2.0 * math.pi * (self._tap_tick / 9.0)
+        vis_f = 1.0 if self._vis_now else 0.0
+        t_blind_norm = min(1.5, self._t_blind_s / 0.50)
+        last_apex = (self._apex_history_cm[-1] / 10.0) if self._apex_history_cm else 0.0
+        return np.concatenate(
+            [
+                self._last_seen_uv,  # 2
+                self._last_seen_vuv,  # 2
+                np.array([vis_f, t_blind_norm, math.sin(ang), math.cos(ang), last_apex, min(1.0, self._tap_count / 10.0)], dtype=np.float64),  # 6
+                q_off,  # 5
+                qd,  # 5
+                self._a_lpf[:4] if self._a_lpf.size >= 4 else np.zeros(4, dtype=np.float64),  # 4
             ]
         ).astype(np.float32)
 
     def _obs(self):
         if self.obs_mode == "controller":
-            return self.controller_obs_38()
+            return self.controller_obs_24_task() if self._is_v6_task_juggle else self.controller_obs_38()
         if self.obs_mode == "dualcam":
             return self.controller_obs_41()
         if self.obs_mode == "oracle":

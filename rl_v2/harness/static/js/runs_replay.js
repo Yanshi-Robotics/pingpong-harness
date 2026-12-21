@@ -196,21 +196,38 @@ function renderCharts(data) {
   });
 }
 
-function loadVideoStream(runId, stream, hasWrist, hasTop) {
+function loadVideoStream(runId, stream, hasWrist, hasTop, hasSide, { preserveTime = false } = {}) {
   const btnW = document.getElementById("btnReplayWrist");
   const btnT = document.getElementById("btnReplayTop");
+  const btnS = document.getElementById("btnReplaySide");
   if (btnW) btnW.classList.toggle("active", stream === "wrist");
   if (btnT) {
     btnT.classList.toggle("active", stream === "top");
     btnT.style.display = hasTop ? "inline-block" : "none";
   }
+  if (btnS) {
+    btnS.classList.toggle("active", stream === "side");
+    btnS.style.display = hasSide ? "inline-block" : "none";
+  }
 
   const video = document.getElementById("replayVideo");
   const noVid = document.getElementById("replayNoVideo");
-  const hasCur = stream === "wrist" ? hasWrist : hasTop;
+  const resumeTime = preserveTime && isFinite(video.currentTime) ? video.currentTime : 0;
+  const wasPlaying = preserveTime && !video.paused && !video.ended;
+  const hasCur = stream === "wrist" ? hasWrist : stream === "top" ? hasTop : hasSide;
   if (hasCur) {
     noVid.style.display = "none";
     video.style.display = "block";
+    if (preserveTime && resumeTime > 0) {
+      const onMeta = () => {
+        if (isFinite(video.duration) && video.duration > 0) {
+          video.currentTime = Math.min(video.duration, resumeTime);
+        }
+        video.playbackRate = activeSpeed;
+        if (wasPlaying) video.play().catch(() => {});
+      };
+      video.addEventListener("loadedmetadata", onMeta, { once: true });
+    }
     video.src = `/api/runs/${encodeURIComponent(runId)}/video/${stream}?t=${Date.now()}`;
     video.load();
     video.playbackRate = activeSpeed;
@@ -254,7 +271,7 @@ export async function openRunReplay(runId) {
       `结束原因：${sum.reason || "--"} · 帧数：${data.frames || sum.frames || 0}`;
 
     renderCharts(data);
-    loadVideoStream(runId, "wrist", !!data.has_wrist_mp4, !!data.has_top_mp4);
+    loadVideoStream(runId, "wrist", !!data.has_wrist_mp4, !!data.has_top_mp4, !!data.has_side_mp4);
     updatePlayhead(0);
   } catch (e) {
     showAlert(`加载 Run #${runId} 回放失败：${e}`);
@@ -279,10 +296,12 @@ function renderMiniRunsList() {
     .slice(0, 6)
     .map((x) => {
       const cls = x.outcome === "PASS_10S" ? "tag-pass" : x.outcome === "DROP" ? "tag-drop" : "tag-stop";
+      const nCams = (x.has_wrist_mp4 ? 1 : 0) + (x.has_top_mp4 ? 1 : 0) + (x.has_side_mp4 ? 1 : 0);
+      const camTag = nCams > 1 ? ` · ${nCams}摄` : "";
       return `<div class="run-mini-item" data-replay-run="${x.run_id}">
         <span class="mono"><strong>#${x.run_id}</strong> ${Number(x.balance_s).toFixed(2)}s</span>
         <span class="tag ${cls}">${escHtml(x.outcome)}</span>
-        <span class="mono" style="color:var(--ink-muted)">${Number(x.min_voltage_v).toFixed(2)}V</span>
+        <span class="mono" style="color:var(--ink-muted)">${Number(x.min_voltage_v).toFixed(2)}V${camTag}</span>
       </div>`;
     })
     .join("");
@@ -336,14 +355,22 @@ export function initRunsReplay() {
 
   document.getElementById("btnReplayWrist").addEventListener("click", () => {
     if (activeReplayData) {
-      loadVideoStream(activeReplayData.run_id, "wrist", activeReplayData.has_wrist_mp4, activeReplayData.has_top_mp4);
+      loadVideoStream(activeReplayData.run_id, "wrist", !!activeReplayData.has_wrist_mp4, !!activeReplayData.has_top_mp4, !!activeReplayData.has_side_mp4, { preserveTime: true });
     }
   });
   document.getElementById("btnReplayTop").addEventListener("click", () => {
     if (activeReplayData) {
-      loadVideoStream(activeReplayData.run_id, "top", activeReplayData.has_wrist_mp4, activeReplayData.has_top_mp4);
+      loadVideoStream(activeReplayData.run_id, "top", !!activeReplayData.has_wrist_mp4, !!activeReplayData.has_top_mp4, !!activeReplayData.has_side_mp4, { preserveTime: true });
     }
   });
+  const btnReplaySide = document.getElementById("btnReplaySide");
+  if (btnReplaySide) {
+    btnReplaySide.addEventListener("click", () => {
+      if (activeReplayData) {
+        loadVideoStream(activeReplayData.run_id, "side", !!activeReplayData.has_wrist_mp4, !!activeReplayData.has_top_mp4, !!activeReplayData.has_side_mp4, { preserveTime: true });
+      }
+    });
+  }
 
   document.querySelectorAll("#replaySpeedBar button[data-speed]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -376,7 +403,9 @@ export async function pollRuns() {
     const r = await fetchRuns();
     const runs = r.runs || [];
     cachedRuns = runs;
-    const digest = runs.map((x) => `${x.run_id}:${x.outcome}:${x.has_wrist_mp4 ? 1 : 0}`).join("|");
+    const digest = runs
+      .map((x) => `${x.run_id}:${x.outcome}:${x.has_wrist_mp4 ? 1 : 0}${x.has_top_mp4 ? 1 : 0}${x.has_side_mp4 ? 1 : 0}`)
+      .join("|");
     if (digest === lastRunsDigest) return;
     lastRunsDigest = digest;
     renderMiniRunsList();

@@ -104,7 +104,7 @@ def _download_single_file(repo_id: str, remote_path: str, dest_path: Path, hf_en
 
     base = hf_endpoint.rstrip("/")
     url = f"{base}/{repo_id}/resolve/main/{remote_path}"
-    req = urllib.request.Request(url, headers={"User-Agent": "pingpong-harness/0.7.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "pingpong-harness/0.8.0"})
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
     try:

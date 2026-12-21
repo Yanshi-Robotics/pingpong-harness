@@ -87,12 +87,19 @@ def rollout_segment(
     act_rad: np.ndarray,
     st_rad: np.ndarray,
     delay_steps: int,
-    n_substeps: int = 16,
+    n_substeps: int | None = None,
+    *,
+    ctrl_dt_s: float = 1.0 / 30.0,
 ) -> np.ndarray:
     """Open-loop forward simulation replaying recorded Leader actions through MuJoCo."""
     qadr = [m.joint(j).qposadr[0] for j in ARM_JOINTS]
     vadr = [m.joint(j).dofadr[0] for j in ARM_JOINTS]
     aids = [m.actuator(j).id for j in ARM_JOINTS]
+    eff_substeps = (
+        int(n_substeps)
+        if n_substeps is not None
+        else max(1, int(round(float(ctrl_dt_s) / float(m.opt.timestep))))
+    )
 
     d = mujoco.MjData(m)
     mujoco.mj_resetData(m, d)
@@ -108,11 +115,261 @@ def rollout_segment(
         cmd_idx = max(0, i - delay_steps)
         for k in range(5):
             d.ctrl[aids[k]] = float(act_rad[cmd_idx, k])
-        for _ in range(n_substeps):
+        for _ in range(eff_substeps):
             mujoco.mj_step(m, d)
         for k in range(5):
             q_sim[i, k] = d.qpos[qadr[k]]
     return q_sim
+
+
+def apply_backlash_deadband(
+    q_cmd_rad: np.ndarray,
+    q_applied_prev_rad: np.ndarray,
+    backlash_rad: np.ndarray | float,
+) -> np.ndarray:
+    """1:345 spur-gear backlash + firmware deadband hysteresis operator in joint space."""
+    half_bl = 0.5 * np.maximum(0.0, np.asarray(backlash_rad, dtype=np.float64))
+    diff = np.asarray(q_cmd_rad, dtype=np.float64) - np.asarray(q_applied_prev_rad, dtype=np.float64)
+    moved = np.abs(diff) > half_bl
+    return np.where(moved, q_cmd_rad - np.sign(diff) * half_bl, q_applied_prev_rad)
+
+
+def compute_5v_back_emf_forcerange(
+    qd_rad_s: np.ndarray,
+    *,
+    tau_stall_nm: np.ndarray | float = 1.348,
+    omega_no_load_rad_s: np.ndarray | float = 3.85,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Four-quadrant 5 V brushed PMDC torque-speed bounds `(tau_lo, tau_hi)`.
+
+    Forward driving torque decays linearly to 0 at `qd = +omega_no_load_rad_s` due to back-EMF,
+    while opposing/plugging torque increases up to `2 * tau_stall_nm` when decelerating fast motion.
+    """
+    qd = np.asarray(qd_rad_s, dtype=np.float64)
+    tau_s = np.maximum(0.05, np.asarray(tau_stall_nm, dtype=np.float64))
+    w_nl = np.maximum(0.35, np.asarray(omega_no_load_rad_s, dtype=np.float64))
+    tau_hi = np.clip(tau_s * (1.0 - qd / w_nl), 0.0, 2.0 * tau_s)
+    tau_lo = np.clip(-tau_s * (1.0 + qd / w_nl), -2.0 * tau_s, 0.0)
+    return tau_lo, tau_hi
+
+
+def rollout_segment_5v_back_emf(
+    m: mujoco.MjModel,
+    act_rad: np.ndarray,
+    st_rad: np.ndarray,
+    delay_steps: int,
+    *,
+    omega_no_load_rad_s: np.ndarray | float = 3.85,
+    backlash_rad: np.ndarray | float = 0.0,
+    tau_stall_nm: np.ndarray | float = 1.348,
+    ctrl_dt_s: float = 1.0 / 30.0,
+    n_substeps: int | None = None,
+) -> np.ndarray:
+    """Open-loop forward simulation with 5 V DC back-EMF velocity ceiling & gear backlash hysteresis."""
+    qadr = [m.joint(j).qposadr[0] for j in ARM_JOINTS]
+    vadr = [m.joint(j).dofadr[0] for j in ARM_JOINTS]
+    aids = [m.actuator(j).id for j in ARM_JOINTS]
+    eff_substeps = (
+        int(n_substeps)
+        if n_substeps is not None
+        else max(1, int(round(float(ctrl_dt_s) / float(m.opt.timestep))))
+    )
+    saved_fr = m.actuator_forcerange[aids].copy()
+
+    d = mujoco.MjData(m)
+    mujoco.mj_resetData(m, d)
+    for k in range(5):
+        d.qpos[qadr[k]] = float(st_rad[0, k])
+        d.qvel[vadr[k]] = 0.0
+    mujoco.mj_forward(m, d)
+
+    N = len(act_rad)
+    q_sim = np.zeros((N, 5), dtype=np.float64)
+    q_sim[0] = st_rad[0]
+    q_applied = st_rad[0, :5].copy()
+    try:
+        for i in range(1, N):
+            cmd_idx = max(0, i - int(delay_steps))
+            q_applied = apply_backlash_deadband(act_rad[cmd_idx, :5], q_applied, backlash_rad)
+            for k in range(5):
+                d.ctrl[aids[k]] = float(q_applied[k])
+            for _ in range(eff_substeps):
+                qd_now = np.array([d.qvel[vadr[k]] for k in range(5)], dtype=np.float64)
+                t_lo, t_hi = compute_5v_back_emf_forcerange(
+                    qd_now,
+                    tau_stall_nm=tau_stall_nm,
+                    omega_no_load_rad_s=omega_no_load_rad_s,
+                )
+                for k in range(5):
+                    m.actuator_forcerange[aids[k], 0] = float(t_lo[k])
+                    m.actuator_forcerange[aids[k], 1] = float(t_hi[k])
+                mujoco.mj_step(m, d)
+            for k in range(5):
+                q_sim[i, k] = d.qpos[qadr[k]]
+    finally:
+        m.actuator_forcerange[aids] = saved_fr
+    return q_sim
+
+
+def fit_stage4_5v_back_emf_and_backlash(
+    m: mujoco.MjModel,
+    act_rad: np.ndarray,
+    st_rad: np.ndarray,
+    *,
+    ctrl_dt_s: float = 1.0 / 30.0,
+    delay_candidates: tuple[int, ...] = (1, 2, 3),
+    max_nfev: int = 30,
+) -> dict:
+    """Identify unified `P=32, D=32` 5 V STS3215 Back-EMF speed ceiling, gear backlash, and stiffness.
+
+    Constrains identical STS3215-C001 motors to a shared electrical stiffness band while identifying
+    `omega_no_load_rad_s`, per-joint `backlash_deg`, `kp`, `kv`, `damping`, and `armature`.
+    """
+    act = np.asarray(act_rad, dtype=np.float64)[:, :5]
+    st = np.asarray(st_rad, dtype=np.float64)[:, :5]
+    if len(act) < 10 or len(act) != len(st):
+        raise ValueError(f"Expected matching (N>=10, 5) trajectories, got {act.shape} vs {st.shape}")
+
+    # Parameter vector (13-D compact physically constrained model):
+    #   [kp_shared, kv_shared, armature_shared, omega_nl_rad_s, tau_stall_nm,
+    #    backlash_pan_deg, backlash_lift_deg, backlash_elbow_deg, backlash_wf_deg, backlash_wr_deg,
+    #    damp_lift_elbow, damp_wrist, fric_shared]
+    x0 = np.array([28.0, 0.85, 0.0065, 3.85, 1.348, 0.45, 0.45, 0.50, 0.45, 0.40, 0.25, 0.14, 0.10], dtype=np.float64)
+    lb = np.array([14.0, 0.15, 0.0015, 2.20, 0.950, 0.00, 0.00, 0.00, 0.00, 0.00, 0.02, 0.02, 0.01], dtype=np.float64)
+    ub = np.array([55.0, 2.50, 0.0280, 6.50, 1.650, 1.60, 1.60, 1.60, 1.60, 1.60, 1.20, 1.00, 0.35], dtype=np.float64)
+
+    def _apply_vec(v: np.ndarray) -> tuple[float, float, np.ndarray]:
+        kp_s, kv_s, arm_s, w_nl, t_st = float(v[0]), float(v[1]), float(v[2]), float(v[3]), float(v[4])
+        bl_rad = np.deg2rad(v[5:10])
+        d_arm, d_wr, fric_s = float(v[10]), float(v[11]), float(v[12])
+        p_map = {}
+        for idx, jn in enumerate(ARM_JOINTS):
+            p_map[jn] = {
+                "kp": kp_s,
+                "kv": kv_s,
+                "damping": d_wr if idx >= 3 else d_arm,
+                "frictionloss": fric_s,
+                "armature": arm_s,
+            }
+        apply_actuator_params(m, p_map)
+        return w_nl, t_st, bl_rad
+
+    # Save baseline XML gains so initial delay search checks both current XML plant and unified P=32 prior x0
+    init_p_map = {}
+    for jn in ARM_JOINTS:
+        aid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_ACTUATOR, jn)
+        jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, jn)
+        did = int(m.jnt_dofadr[jid])
+        init_p_map[jn] = {
+            "kp": float(m.actuator_gainprm[aid, 0]),
+            "kv": float(-m.actuator_biasprm[aid, 2]),
+            "damping": float(m.dof_damping[did]),
+            "frictionloss": float(m.dof_frictionloss[did]),
+            "armature": float(m.dof_armature[did]),
+        }
+
+    best_delay = 2
+    best_rmse = 1e9
+    for use_x0 in (False, True):
+        if use_x0:
+            w_nl0, t_st0, bl0 = _apply_vec(x0)
+        else:
+            apply_actuator_params(m, init_p_map)
+            w_nl0, t_st0, bl0 = float(x0[3]), float(x0[4]), np.deg2rad(x0[5:10])
+        for d_cand in delay_candidates:
+            q_s = rollout_segment_5v_back_emf(
+                m,
+                act,
+                st,
+                delay_steps=int(d_cand),
+                omega_no_load_rad_s=w_nl0,
+                backlash_rad=bl0,
+                tau_stall_nm=t_st0,
+                ctrl_dt_s=ctrl_dt_s,
+            )
+            rmse = float(np.sqrt(np.mean(np.rad2deg(q_s - st) ** 2)))
+            if rmse < best_rmse:
+                best_rmse = rmse
+                best_delay = int(d_cand)
+
+    def _make_res(delay_val: int):
+        def _res(v: np.ndarray) -> np.ndarray:
+            w_nl, t_st, bl_rad = _apply_vec(v)
+            q_s = rollout_segment_5v_back_emf(
+                m,
+                act,
+                st,
+                delay_steps=int(delay_val),
+                omega_no_load_rad_s=w_nl,
+                backlash_rad=bl_rad,
+                tau_stall_nm=t_st,
+                ctrl_dt_s=ctrl_dt_s,
+            )
+            return np.rad2deg(q_s - st).ravel()
+
+        return _res
+
+    opt = least_squares(_make_res(best_delay), x0, bounds=(lb, ub), max_nfev=int(max_nfev), xtol=1e-3, ftol=1e-3)
+    # Pass 2: re-verify integer delay_candidates at fitted continuous parameters to break initial phase-lag coupling
+    w_nl_f, t_st_f, bl_rad_f = _apply_vec(opt.x)
+    post_best_delay = best_delay
+    post_best_rmse = 1e9
+    for d_cand in delay_candidates:
+        q_c = rollout_segment_5v_back_emf(
+            m,
+            act,
+            st,
+            delay_steps=int(d_cand),
+            omega_no_load_rad_s=w_nl_f,
+            backlash_rad=bl_rad_f,
+            tau_stall_nm=t_st_f,
+            ctrl_dt_s=ctrl_dt_s,
+        )
+        c_rmse = float(np.sqrt(np.mean(np.rad2deg(q_c - st) ** 2)))
+        if c_rmse < post_best_rmse:
+            post_best_rmse = c_rmse
+            post_best_delay = int(d_cand)
+    if post_best_delay != best_delay:
+        best_delay = post_best_delay
+        opt = least_squares(
+            _make_res(best_delay),
+            opt.x,
+            bounds=(lb, ub),
+            max_nfev=max(6, int(max_nfev) // 2),
+            xtol=1e-3,
+            ftol=1e-3,
+        )
+        w_nl_f, t_st_f, bl_rad_f = _apply_vec(opt.x)
+    q_fit = rollout_segment_5v_back_emf(
+        m,
+        act,
+        st,
+        delay_steps=best_delay,
+        omega_no_load_rad_s=w_nl_f,
+        backlash_rad=bl_rad_f,
+        tau_stall_nm=t_st_f,
+        ctrl_dt_s=ctrl_dt_s,
+    )
+    err_deg = np.rad2deg(q_fit - st)
+    per_joint = {jn: round(float(np.sqrt(np.mean(err_deg[:, i] ** 2))), 4) for i, jn in enumerate(ARM_JOINTS)}
+    overall = round(float(np.sqrt(np.mean(err_deg ** 2))), 4)
+    return {
+        "model_type": "sts3215_5v_back_emf_backlash_v1",
+        "command_delay_steps": int(best_delay),
+        "command_delay_ms": round(best_delay * 1000.0 * ctrl_dt_s, 2),
+        "kp_shared_nm_per_rad": round(float(opt.x[0]), 4),
+        "kv_shared_nms_per_rad": round(float(opt.x[1]), 4),
+        "armature_shared_kg_m2": round(float(opt.x[2]), 5),
+        "omega_no_load_rad_s": round(float(w_nl_f), 4),
+        "omega_no_load_deg_s": round(float(np.rad2deg(w_nl_f)), 2),
+        "tau_stall_5v_nm": round(float(t_st_f), 4),
+        "backlash_deg": {jn: round(float(opt.x[5 + i]), 4) for i, jn in enumerate(ARM_JOINTS)},
+        "damping_arm_nms_per_rad": round(float(opt.x[10]), 4),
+        "damping_wrist_nms_per_rad": round(float(opt.x[11]), 4),
+        "frictionloss_nm": round(float(opt.x[12]), 4),
+        "per_joint_rmse_deg": per_joint,
+        "overall_rmse_deg": overall,
+    }
 
 
 def _extract_clamped_window(ep: dict, offsets_deg: dict[str, float]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -153,7 +410,34 @@ def main() -> None:
     ap.add_argument("--m1-json", type=Path, default=repo / "data/paddle_measurements/derived/cn2_m1_asset_summary.json")
     ap.add_argument("--out-json", type=Path, default=repo / "reports/real2sim_v2/m2_sysid_results.json")
     ap.add_argument("--out-plot", type=Path, default=repo / "reports/real2sim_v2/m2_sysid_validation.png")
+    ap.add_argument(
+        "--stage4-npz",
+        type=Path,
+        default=None,
+        help="Optional Stage 4 multi-frequency chirp/staircase/step capture NPZ for 5 V Back-EMF + Backlash fitting.",
+    )
+    ap.add_argument(
+        "--fit-back-emf-backlash",
+        action="store_true",
+        help="Fit 5 V Brushed-DC Back-EMF speed ceiling & 1:345 gear backlash model instead of unconstrained <position>.",
+    )
     args = ap.parse_args()
+
+    if args.stage4_npz is not None:
+        z = np.load(args.stage4_npz)
+        act_rad = np.deg2rad(np.asarray(z["q_cmd_deg"], dtype=np.float64)[:, :5])
+        st_rad = np.deg2rad(np.asarray(z["q_meas_deg"], dtype=np.float64)[:, :5])
+        t_arr = np.asarray(z["t_s"], dtype=np.float64)
+        ctrl_dt = float(np.median(np.diff(t_arr))) if len(t_arr) > 2 else (1.0 / 30.0)
+        scene_xml = repo / "real2sim/assets/scene_cn2_direct_grasp.xml"
+        m_s4 = mujoco.MjModel.from_xml_path(str(scene_xml))
+        m_s4.geom_contype[:] = 0
+        m_s4.geom_conaffinity[:] = 0
+        res_s4 = fit_stage4_5v_back_emf_and_backlash(m_s4, act_rad, st_rad, ctrl_dt_s=ctrl_dt)
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(json.dumps(res_s4, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(res_s4, ensure_ascii=False, indent=2))
+        return
 
     m0 = json.loads(args.m0_json.read_text(encoding="utf-8"))
     m1 = json.loads(args.m1_json.read_text(encoding="utf-8"))

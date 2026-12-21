@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-22
+
+### Added
+- **Operational-Space Control Contract, 3-State EKF-Smith Balancer & 5-Phase Juggling (`rl_v2/control_contract.py`, `rl_v2/harness/smooth_balance.py`, `rl_v2/harness/juggle_supervisor.py`)**:
+  - Introduced a single-source-of-truth operational-space control contract (`BladeTaskCommand`, `BladeOperationalSpaceMapper`, `BiasConsistentBallEKF3State`, and `DeployContractV2`) shared identically between MuJoCo training/evaluation environments (`rl_v2/env_cn2.py`, `rl_v2/env_cn2_juggle.py`) and the real-time deployment FSM (`rl_v2/harness/state_machine.py`), achieving `< 1e-6` 300-step bit-exact trajectory parity.
+  - Replaced 2-state ball velocity filtering with a **3-state bias-consistent Extended Kalman Filter (`[p, v, b_tilt]`) + Command-Queue Smith Predictor** governed by solid-sphere rolling dynamics ($a = \frac{3}{5}g\theta \approx 5.886\text{ m/s}^2/\text{rad}$), eliminating velocity-hallucination drift under static paddle tilt (`30/32 = 93.8%` 10 s survival in simulation under fixed `±5.0°` 3D static tilt, `15 Hz` asynchronous camera hold, `2+3` step vision/action delay, `0.7°` backlash, and 5V Back-EMF saturation).
+  - Added **`UnifiedOperationalJuggleController`** (`soft_catch -> balance_lock -> pop_launch -> flight_track -> apex_return`) operating within 5V STS3215 kinematic velocity ceilings (`4.4 rad/s` no-load / `~3.0 rad/s` loaded) for both `10–20 cm` soft drop-catch damping and `5–15 cm` controlled rhythm juggling.
+- **SE(3) Handle-in-Jaw Calibration, Ball-Roll Auto-Level Wizard & High-FPS 3-Camera 3D Perception**:
+  - Upgraded `CartesianLeveler` (`rl_v2/harness/cartesian_ik.py`) with 4-DOF SE(3) blade-in-jaw estimation (`estimate_blade_in_jaw_se3` from red-rubber ellipse contour geometry), exact lever-arm desk-clearance `blade_fk`, corrected blade-normal `level_trim` roll sign, and a 1-click **`auto_level_ball_roll`** (`0.40 s` rolling-acceleration fit reducing `3.8°–5.0°` static tilt to `< 0.4°`).
+  - Optimized `real2sim/vision_white_ball.py` (`1.73 ms` @ `640×480` via half-resolution HSV blade masking + full-resolution ball ROI refinement), added hardware-locked V4L2 manual exposure (`60 fps` MJPG `buffersize=1` with `fresh_mask` duplicate-frame rejection), added persistent `/dev/v4l/by-path/` 3-camera support (`wrist` + `top` + `side`) with parallel H.264 recording, and added `StereoBallTriangulator3D` (`Top+Side` ray-triangulated metric 3D ball state `< 2.5 mm` error across `0–200 mm` flight) plus `VisionNetV4` (`rl_v2/vision_net_v3.py`, `1.80 ms` CPU).
+- **960 Hz (`condim=6`) Rolling-Contact Physics, 5V Back-EMF/Backlash SysID & V6 Asymmetric Actor-Critic RL**:
+  - Upgraded `real2sim/assets/scene_cn2_direct_grasp.xml` and `scene_sim_interactive.xml` to `dt = 0.00104167 s` (`960 Hz`, `32` substeps @ `30 Hz`) with `condim="6"` rolling resistance, eliminating coarse-step super-elastic bounce (`e_sim ≈ 0.69–0.71 < 1.0` across `2–20 cm` drops).
+  - Extended `real2sim/fit_actuator_sysid.py` with 5V Back-EMF torque-speed linear droop and gear backlash deadzone modeling, and added `real2sim/collect_stage4_sysid_and_restitution.py` for 30 s hardware chirp sweeps and 3-drop restitution measurement.
+  - Upgraded `rl_v2/ppo_v2.py` and `rl_v2/train_ppo_v2.py` with V6 Asymmetric Actor-Critic (`PrivilegedCriticNet` conditioning on privileged tilt, delay queue, CoR, and true 3D ball state) over native `2-D` (Balance) and `4-D` (Juggle) operational-space residual actions with CAPS temporal smoothness regularization.
+
+### Fixed
+- **Unified STS3215 `P=32, D=32` Firmware Lock, Zero-Jump Passive `SAG_CAL` & Viewport-Safe RL Workbench**:
+  - Removed live runtime EEPROM `P_Coefficient` softening (`P=20/24` failed to switch back while `Torque_Enable=1` locks EEPROM registers 21–22 and amplified static gravity sag); `safe_configure_5v_arm_servos` now enforces and reads back unified `P=32, D=32` prior to torque enablement while keeping `Torque_Limit` in unlocked SRAM.
+  - Changed `SAG_CAL` (`rl_v2/harness/state_machine.py`) to passive zero-jump hold at the already sag-compensated `HOLD` pose (`0.00°` paddle tilt shift at `RL_ARMED` entry) and collapsed the secondary level-trim `<details>` accordion by default so **`▶ Start RL Mode`** always stays above the fold on `100dvh` screens.
+
 ## [0.7.0] - 2026-12-11
 
 ### Changed

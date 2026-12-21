@@ -135,7 +135,9 @@ class FdVelV2:
         max_dw_dn: float = 0.22,
         max_v: float = 0.95,
     ):
-        self.k = blade_radius / dt / 0.5  # maps delta(pos/R) -> vel / (0.5 m/s)
+        self.blade_radius = float(blade_radius)
+        self.dt = float(max(1e-4, dt))
+        self.k = self.blade_radius / self.dt / 0.5  # maps delta(pos/R) -> vel / (0.5 m/s) at nominal dt
         self.alpha = float(alpha)
         self.max_dw_up = float(max_dw_up)
         self.max_dw_dn = float(max_dw_dn)
@@ -148,8 +150,13 @@ class FdVelV2:
         self._missed = 0
         self._bounce_cool = 0
 
-    def update(self, p_norm: np.ndarray, visible: bool = True) -> np.ndarray:
-        """Update with normalized [u/R, w/R]."""
+    def update(self, p_norm: np.ndarray, visible: bool = True, *, dt: float | None = None) -> np.ndarray:
+        """Update with normalized `[u/R, w/R]` and optional elapsed fresh-frame `dt` (seconds).
+
+        When `dt` is provided (e.g. `dt_vis = k_gap * dt_ctrl` or fresh camera timestamp delta),
+        velocity and monocular parallax rate gates scale by `dt` so 15 Hz skipped duplicate frames
+        NEVER double estimated ball speed or trigger false bounce-parallax clamps.
+        """
         if not visible:
             self._missed += 1
             if self.p is None:
@@ -158,22 +165,28 @@ class FdVelV2:
             return np.r_[self.p, self.v]
         p = np.asarray(p_norm, dtype=np.float64).copy()
         if self.p is not None:
-            gap = self._missed + 1
+            if dt is not None and math.isfinite(float(dt)) and float(dt) > 1e-4:
+                dt_eff = float(np.clip(dt, 0.004, 0.50))
+                gap = max(0.25, dt_eff / self.dt)
+                k_over_gap = self.blade_radius / dt_eff / 0.5
+            else:
+                gap = float(self._missed + 1)
+                k_over_gap = self.k / gap
             dp = p - self.p
             dw_rate = float(dp[1]) / gap
             if dw_rate > self.max_dw_up:
                 # Rising vertical bounce parallax spike: tightly clamp +w jump and damp fake +vw
                 p[1] = self.p[1] + self.max_dw_up * gap * 0.45
                 self._bounce_cool = 3
-                raw_v = np.array([np.clip(dp[0] * (self.k / gap), -self.max_v, self.max_v), 0.0], dtype=np.float64)
+                raw_v = np.array([np.clip(dp[0] * k_over_gap, -self.max_v, self.max_v), 0.0], dtype=np.float64)
                 self.v = 0.55 * self.v + 0.45 * raw_v
             elif dw_rate < -self.max_dw_dn:
                 # Falling back onto rubber from parallax apex: accept true lower w without fake -vw crash
                 self._bounce_cool = 2
-                raw_v = np.array([np.clip(dp[0] * (self.k / gap), -self.max_v, self.max_v), 0.0], dtype=np.float64)
+                raw_v = np.array([np.clip(dp[0] * k_over_gap, -self.max_v, self.max_v), 0.0], dtype=np.float64)
                 self.v = 0.50 * self.v + 0.50 * raw_v
             else:
-                raw_v = np.clip(dp * (self.k / gap), -self.max_v, self.max_v)
+                raw_v = np.clip(dp * k_over_gap, -self.max_v, self.max_v)
                 if self._bounce_cool > 0:
                     raw_v[1] *= 0.35
                     self._bounce_cool -= 1
@@ -229,13 +242,52 @@ class CN2DirectGraspEnv(gym.Env):
         mix_high_margin_ready: bool = False,  # opt-in V4: mix REAL_HIGH_MARGIN_READY_Q_DEG (21 deg margin) with nominal ready
         eval_edge_mode: bool = False,  # deterministic perimeter edge-recovery evaluation spawns (r=45..68 mm + outward roll)
         eval_bg_preset: str | None = None,  # optional named visual background preset when light_model=False
+        vis_delay_range: tuple[int, int] = (0, 0),  # opt-in V5: split vision delay (ticks) separate from act_delay
+        action_lpf_alpha: float = 1.0,  # opt-in V5: in-env first-order action EMA LPF (1.0 = pass-through)
+        qd_ema_alpha: float = 1.0,  # opt-in V5: EMA smoothing on joint velocity qd obs (1.0 = raw qvel)
+        backlash_deg_range: tuple[float, float] = (0.0, 0.0),  # opt-in V5: explicit gear backlash hysteresis DR (deg)
+        wrist_2dof_mode: bool = False,  # opt-in V5: freeze q[0:3] at ep_home+sag, route actions to bounded 2-DoF wrist tilt
+        residual_pd_scale: float = 0.0,  # opt-in V5: bounded RL residual (rad) atop analytical smooth 2-DoF wrist-tilt PD base
+        wrist_tilt_max_deg: float = 10.0,  # opt-in V5: symmetric tilt bound (deg) for 2-DoF / residual wrist modes
+        control_space: str = "legacy_joint_5dof",  # V6: "legacy_joint_5dof" | "wrist_2dof_residual" | "wrist_2dof_direct"
+        residual_max_deg: float = 4.0,  # V6: max residual tilt authority (deg) atop SmoothWristPDController
+        residual_gain: float = 1.0,  # V6: residual authority multiplier in [0, 1]
+        lock_latency_dr: bool = False,  # V6: never shrink act/vis latency DR toward 0 when dr_scale < 1
+        async_vis_hz_range: tuple[float, float] | None = None,  # V6: 12-30 Hz async camera frame-hold DR
+        wrist_frustum_clip: bool = False,  # V6: project 3D ball into wrist camera frustum (y_px < 4 -> vis=0)
+        uncalibrated_tilt_deg_range: tuple[float, float] | None = None,  # V6: +-6.5 deg uncalibrated static tilt DR
+        back_emf_omega_nl_rad_s: float | None = None,  # V6: 5V brushed-DC torque-speed envelope (e.g. 4.4 rad/s)
+        blade_scale_dr_range: tuple[float, float] | None = None,  # V6: detected blade scale ratio DR
         light_model: bool | None = None,
         scene_xml: Path = SCENE_V2,
         config_json: Path = CN2_CONFIG,
         seed: int | None = None,
     ):
         assert obs_mode in ("controller", "image")
+        assert control_space in ("legacy_joint_5dof", "wrist_2dof_residual", "wrist_2dof_direct")
         self.obs_mode = obs_mode
+        self.control_space = str(control_space)
+        self._is_v6_task_space = self.control_space in ("wrist_2dof_residual", "wrist_2dof_direct")
+        self.residual_max_deg = float(max(0.0, residual_max_deg))
+        self.residual_gain = float(np.clip(residual_gain, 0.0, 1.0))
+        self.lock_latency_dr = bool(lock_latency_dr or self._is_v6_task_space)
+        self.async_vis_hz_range = (
+            None
+            if async_vis_hz_range is None
+            else (max(5.0, float(async_vis_hz_range[0])), max(5.0, float(async_vis_hz_range[1])))
+        )
+        self.wrist_frustum_clip = bool(wrist_frustum_clip)
+        self.uncalibrated_tilt_deg_range = (
+            None
+            if uncalibrated_tilt_deg_range is None
+            else (float(uncalibrated_tilt_deg_range[0]), float(uncalibrated_tilt_deg_range[1]))
+        )
+        self.back_emf_omega_nl_rad_s = (
+            None if back_emf_omega_nl_rad_s is None else float(max(0.2, back_emf_omega_nl_rad_s))
+        )
+        self.blade_scale_dr_range = (
+            None if blade_scale_dr_range is None else (float(blade_scale_dr_range[0]), float(blade_scale_dr_range[1]))
+        )
         self.image_hw = image_hw
         self.max_steps = int(max_steps)
         self.action_scale = float(action_scale)
@@ -271,6 +323,15 @@ class CN2DirectGraspEnv(gym.Env):
         self.mix_high_margin_ready = bool(mix_high_margin_ready)
         self.eval_edge_mode = bool(eval_edge_mode)
         self.eval_bg_preset = None if eval_bg_preset is None else str(eval_bg_preset)
+        v_lo, v_hi = max(0, int(vis_delay_range[0])), max(0, int(vis_delay_range[1]))
+        self.vis_delay_range = (min(v_lo, v_hi), max(v_lo, v_hi))
+        self.action_lpf_alpha = float(np.clip(action_lpf_alpha, 1e-3, 1.0))
+        self.qd_ema_alpha = float(np.clip(qd_ema_alpha, 1e-3, 1.0))
+        b_lo, b_hi = max(0.0, float(backlash_deg_range[0])), max(0.0, float(backlash_deg_range[1]))
+        self.backlash_deg_range = (min(b_lo, b_hi), max(b_lo, b_hi))
+        self.wrist_2dof_mode = bool(wrist_2dof_mode)
+        self.residual_pd_scale = float(max(0.0, residual_pd_scale))
+        self.wrist_tilt_max_rad = math.radians(float(max(1.0, wrist_tilt_max_deg)))
         self.rng = np.random.default_rng(seed)
 
         self.nominal_home_q = load_nominal_ready_q_rad(config_json)
@@ -279,8 +340,9 @@ class CN2DirectGraspEnv(gym.Env):
 
         use_light = (obs_mode == "controller") if light_model is None else bool(light_model)
         self.m = self._load_model(scene_xml, light=use_light)
-        self.m.opt.timestep = 1.0 / 480.0
-        self.n_substeps = 16  # 480 / 16 = 30 Hz control
+        if float(self.m.opt.timestep) > 1.0 / 480.0 + 1e-6:
+            self.m.opt.timestep = 1.0 / 480.0
+        self.n_substeps = max(1, int(round((1.0 / 30.0) / float(self.m.opt.timestep))))
         self.d = mujoco.MjData(self.m)
 
         m = self.m
@@ -338,20 +400,42 @@ class CN2DirectGraspEnv(gym.Env):
 
         self._renderer: mujoco.Renderer | None = None
         h, w = image_hw
-        self.obs_dim = 14 + 5 * self.act_hist
+        self.act_dim = 2 if self._is_v6_task_space else 5
+        self.obs_dim = 20 if self._is_v6_task_space else (14 + 5 * self.act_hist)
+        self.critic_obs_dim = 32
         if obs_mode == "controller":
             self.observation_space = spaces.Box(-np.inf, np.inf, (self.obs_dim,), np.float32)
         else:
             self.observation_space = spaces.Dict({"image": spaces.Box(0, 255, (h, w, 3), np.uint8)})
-        self.action_space = spaces.Box(-1.0, 1.0, (5,), np.float32)
+        self.action_space = spaces.Box(-1.0, 1.0, (self.act_dim,), np.float32)
 
         self._fd = FdVelV2(blade_radius=self.blade_radius)
         self._ball_obs = np.zeros(4, dtype=np.float64)
         self._hist = np.zeros((self.act_hist, 5), dtype=np.float64)
         self._q_target = self.nominal_home_q.copy()
-        self._prev_action = np.zeros(5, dtype=np.float64)
+        self._prev_action = np.zeros(self.act_dim, dtype=np.float64)
+        self._prev_raw_action = np.zeros(self.act_dim, dtype=np.float64)
         self._delay_buf: list[np.ndarray] = []
+        self._q_cmd_delay_buf: list[np.ndarray] = []
         self._action_delay = min_latency
+        self._vis_delay = self.vis_delay_range[0]
+        self._vis_delay_buf: list[tuple[np.ndarray, bool, int]] = []
+        self._vis_seq_counter: int = 1
+        self._last_ingested_seq: int | None = None
+        self._ticks_since_fresh_vis: int = 0
+        self._ep_vis_hz: float = 30.0
+        self._vis_phase_acc: float = 0.0
+        self._last_cam_sample: tuple[np.ndarray, bool, int] = (np.zeros(2, dtype=np.float64), True, 1)
+        self._last_seen_packet: tuple[np.ndarray, bool, int] = (np.zeros(2, dtype=np.float64), True, 1)
+        self._ep_blade_scale_ratio: float = 1.0
+        self._q_believed_home = self.nominal_home_q.copy()
+        self._q_true_home = self.nominal_home_q.copy()
+        self._v6_smooth_ctrl: Any = None
+        self._a_lpf = np.zeros(self.act_dim, dtype=np.float64)
+        self._qd_ema = np.zeros(5, dtype=np.float64)
+        self._q_home_target = self.nominal_home_q.copy()
+        self._wrist_tilt_pinv = np.array([[0.0, -1.0], [-1.0, 0.0]], dtype=np.float64)
+        self._dq_pd_lpf = np.zeros(2, dtype=np.float64)
         self._img_aug = (1.0, 0.0, 0.0)
         self._glare_blob: tuple[float, float, float, float] | None = None
         self._grasp_tilt_deg = 0.0
@@ -444,6 +528,9 @@ class CN2DirectGraspEnv(gym.Env):
         self._restore_nominal()
         if s <= 0.0:
             self._action_delay = self.min_latency
+            self._vis_delay = self.vis_delay_range[0]
+            self._deadband_rad = math.radians(self.backlash_deg_range[0]) if self.backlash_deg_range[1] > 0.0 else 0.0
+            self._rail_sag_gain = 0.0
             return
 
         # 1. Physically Clamped 6-DoF Grasp-Pose DR (pivoted at actual jaw clamp CLAMP_PIVOT_M!)
@@ -494,7 +581,14 @@ class CN2DirectGraspEnv(gym.Env):
         m.actuator_forcerange[self.act_ids, 1] = tau_cap
         self._torque_cap_nm = tau_cap
         self._base_torque_cap_nm = tau_cap
-        if self.v3_edge_sim2real:
+        if self.backlash_deg_range[1] > 0.0:
+            b_lo, b_hi = self.backlash_deg_range
+            if abs(b_hi - b_lo) <= 1e-9:
+                self._deadband_rad = math.radians(b_lo)
+            else:
+                self._deadband_rad = math.radians(float(r.uniform(b_lo, b_hi) * s))
+            self._rail_sag_gain = float(r.uniform(0.0, 0.06) * s) if self.v3_edge_sim2real else 0.0
+        elif self.v3_edge_sim2real:
             # Real STS3215 gear backlash / static deadband DR (0..0.35 deg = 1-4 ticks) + bounded 5V rail sag DR (<=6%)
             self._deadband_rad = math.radians(float(r.uniform(0.0, 0.35) * s))
             self._rail_sag_gain = float(r.uniform(0.0, 0.06) * s)
@@ -502,10 +596,26 @@ class CN2DirectGraspEnv(gym.Env):
             self._deadband_rad = 0.0
             self._rail_sag_gain = 0.0
 
-        # 3. Latency DR (interpolates smoothly with curriculum dr_scale)
-        eff_min = int(round(self.min_latency * s))
-        eff_max = max(eff_min, int(round(self.min_latency + (self.max_latency - self.min_latency) * s)))
+        # 3. Latency DR (locked at full physical range when lock_latency_dr=True; split vis_delay independent of act_delay)
+        if self.lock_latency_dr:
+            eff_min = self.min_latency
+            eff_max = max(eff_min, self.max_latency)
+        else:
+            eff_min = int(round(self.min_latency * s))
+            eff_max = max(eff_min, int(round(self.min_latency + (self.max_latency - self.min_latency) * s)))
         self._action_delay = int(r.integers(eff_min, eff_max + 1))
+        if self.vis_delay_range[1] > 0:
+            v_lo, v_hi = self.vis_delay_range
+            if v_lo == v_hi:
+                self._vis_delay = v_lo
+            elif self.lock_latency_dr:
+                self._vis_delay = int(r.integers(v_lo, v_hi + 1))
+            else:
+                eff_vlo = int(round(v_lo * s))
+                eff_vhi = max(eff_vlo, int(round(v_lo + (v_hi - v_lo) * s)))
+                self._vis_delay = int(r.integers(eff_vlo, eff_vhi + 1))
+        else:
+            self._vis_delay = 0
 
         # 4. Ball mass, surface friction & physically passive contact restitution DR (e in [0.00, 0.78])
         bm = 1.0 + r.uniform(-0.15, 0.15) * s
@@ -593,8 +703,9 @@ class CN2DirectGraspEnv(gym.Env):
         else:
             self._restore_nominal()
             self._action_delay = self.min_latency
+            self._vis_delay = self.vis_delay_range[0]
             self._base_torque_cap_nm = self._torque_cap_nm
-            self._deadband_rad = 0.0
+            self._deadband_rad = math.radians(self.backlash_deg_range[0]) if self.backlash_deg_range[1] > 0.0 else 0.0
             self._rail_sag_gain = 0.0
 
         if self.eval_bg_preset is not None and self.obs_mode == "image" and self.m.ntex > 0:
@@ -697,19 +808,41 @@ class CN2DirectGraspEnv(gym.Env):
             self.ep_home_q = base_home.copy()
 
         q0 = np.clip(self.ep_home_q + r.uniform(-0.025, 0.025, 5), self.q_lo, self.q_hi)
+        if self.uncalibrated_tilt_deg_range is not None:
+            t_lo, t_hi = self.uncalibrated_tilt_deg_range
+            t_scale = self.dr_scale if self.domain_rand else 1.0
+            uncal_rad = np.deg2rad(r.uniform(t_lo, t_hi, size=2) * t_scale)
+            self._q_believed_home = q0.copy()
+            q0 = q0.copy()
+            q0[3:5] = np.clip(q0[3:5] + uncal_rad, self.q_lo[3:5] + 0.04, self.q_hi[3:5] - 0.04)
+        else:
+            self._q_believed_home = q0.copy()
+        self._q_true_home = q0.copy()
         d.qpos[self.q_adr] = q0
         d.qpos[self.grip_qadr] = GRIPPER_CLAMPED_RAD
         d.ctrl[self.grip_act] = GRIPPER_CLAMPED_RAD
         mujoco.mj_forward(m, d)
 
-        # Add static gravity-sag feed-forward bias to initial target (mirrors 2 s real-arm sag calibration!)
+        # Add static gravity-sag feed-forward bias to initial target (mirrors real-arm sag calibration!)
         tau_bias = d.qfrc_bias[self.v_adr]
         kp_cur = np.maximum(m.actuator_gainprm[self.act_ids, 0], 1.0)
         q_sag_bias = np.clip(tau_bias / kp_cur, -0.18, 0.18)
         self._q_target = np.clip(q0 + q_sag_bias, self.q_lo, self.q_hi)
+        self._q_home_target = self._q_target.copy()
         self._q_cmd_applied = self._q_target.copy()
         d.ctrl[self.act_ids] = self._q_target
         mujoco.mj_forward(m, d)
+
+        # Precompute decoupled 2x2 wrist-tilt Jacobian pseudoinverse at episode home pose (for V5 residual PD base)
+        if self.wrist_2dof_mode or self.residual_pd_scale > 0.0:
+            _, _, u_j, w_j = self.blade_frame()
+            jacp = np.zeros((3, m.nv), dtype=np.float64)
+            jacr = np.zeros((3, m.nv), dtype=np.float64)
+            mujoco.mj_jacSite(m, d, jacp, jacr, self.blade_site)
+            Jr_w = jacr[:, self.v_adr[3:5]]
+            ez = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            J_tilt = np.vstack([np.cross(u_j, ez) @ Jr_w, np.cross(w_j, ez) @ Jr_w])
+            self._wrist_tilt_pinv = J_tilt.T @ np.linalg.solve(J_tilt @ J_tilt.T + (0.04 ** 2) * np.eye(2), np.eye(2))
 
         # Spawn white ball: V3 full-blade edge-recovery curriculum OR eval_edge_mode OR V2 gentle/drop spawns
         c, n, u, w = self.blade_frame()
@@ -822,10 +955,29 @@ class CN2DirectGraspEnv(gym.Env):
         self._edge_occl_left = 0
         self._peak_bounce_gap_m = 0.0
         self._first_contact_seen = h_above_m <= 0.006
-        self._prev_action = np.zeros(5, dtype=np.float64)
+        self._prev_action = np.zeros(self.act_dim, dtype=np.float64)
+        self._prev_raw_action = np.zeros(self.act_dim, dtype=np.float64)
+        self._a_lpf = np.zeros(self.act_dim, dtype=np.float64)
+        self._qd_ema = self.d.qvel[self.v_adr].copy()
+        self._dq_pd_lpf = np.zeros(2, dtype=np.float64)
         self._hist = np.zeros((self.act_hist, 5), dtype=np.float64)
         self._delay_buf = [np.zeros(5, dtype=np.float64) for _ in range(self._action_delay)]
+        self._q_cmd_delay_buf = [self._q_home_target.copy() for _ in range(self._action_delay)]
         self._fd.reset()
+        self._vis_seq_counter = 1
+        self._last_ingested_seq = None
+        self._ticks_since_fresh_vis = 0
+        if self.async_vis_hz_range is not None:
+            hz_lo, hz_hi = self.async_vis_hz_range
+            self._ep_vis_hz = float(r.uniform(min(hz_lo, hz_hi), max(hz_lo, hz_hi))) if self.domain_rand else float(hz_lo)
+        else:
+            self._ep_vis_hz = 30.0
+        self._vis_phase_acc = 0.0
+        if self.blade_scale_dr_range is not None and self.domain_rand and self.dr_scale > 0.0:
+            sc_lo, sc_hi = self.blade_scale_dr_range
+            self._ep_blade_scale_ratio = float(1.0 + (r.uniform(sc_lo, sc_hi) - 1.0) * self.dr_scale)
+        else:
+            self._ep_blade_scale_ratio = 1.0
 
         if self.ball_noise > 0.0:
             k = float(r.uniform(0.5, 1.5) * self.ball_noise * max(0.3, self.dr_scale))
@@ -838,11 +990,20 @@ class CN2DirectGraspEnv(gym.Env):
                 "par_u": float(r.uniform(-0.18, 0.18)),
                 "h_occl": float(r.uniform(0.020, 0.028)),
             }
-            # Allow height-based occlusion even on t=0 (matches real wrist cam: ball >28mm above rubber is unseen until landing!)
-            self._update_noisy_ball(allow_drop=False, allow_height_occl=True)
+            p_init, vis_init = self._sample_noisy_ball_meas(allow_drop=False, allow_height_occl=True)
         else:
             u0, w0, _, _ = self.ball_in_blade()
-            self._ball_obs = self._fd.update(np.array([u0 / self.blade_radius, w0 / self.blade_radius]), visible=True)
+            p_init = np.array([u0 / self.blade_radius, w0 / self.blade_radius], dtype=np.float64)
+            vis_init = self._check_wrist_frustum_visible() if self.wrist_frustum_clip else True
+
+        self._last_cam_sample = (p_init.copy(), bool(vis_init), self._vis_seq_counter)
+        self._last_seen_packet = (p_init.copy(), bool(vis_init), self._vis_seq_counter)
+        if self._is_v6_task_space or self.async_vis_hz_range is not None:
+            self._vis_delay_buf = [(p_init.copy(), bool(vis_init), self._vis_seq_counter) for _ in range(self._vis_delay)]
+        else:
+            self._vis_delay_buf = [(p_init.copy(), bool(vis_init)) for _ in range(self._vis_delay)]
+        self._last_ingested_seq = self._vis_seq_counter
+        self._ball_obs = self._fd.update(p_init, visible=vis_init)
 
         # For vertical drops in training, optionally advance 0..3 pre-control free-fall ticks (matches RL_ARMED->RL_ACTIVE arrival)
         if is_drop_ep and self.domain_rand and self.fixed_drop_height_m is None:
@@ -852,34 +1013,123 @@ class CN2DirectGraspEnv(gym.Env):
                 d.ctrl[self.grip_act] = GRIPPER_CLAMPED_RAD
                 for _ in range(self.n_substeps):
                     mujoco.mj_step(m, d)
-                if self.ball_noise > 0.0:
-                    self._update_noisy_ball(allow_drop=True, allow_height_occl=True)
-                else:
-                    u_p, w_p, _, _ = self.ball_in_blade()
-                    self._ball_obs = self._fd.update(np.array([u_p / self.blade_radius, w_p / self.blade_radius]), visible=True)
+                self._step_vision_pipeline(allow_drop=True, allow_height_occl=True)
 
-        return self._obs(), self._info()
+        if self._is_v6_task_space:
+            from rl_v2.harness.smooth_balance import SmoothBalanceConfig, SmoothWristPDController
 
-    def _update_noisy_ball(self, allow_drop: bool = True, allow_height_occl: bool = True) -> None:
+            if self._v6_smooth_ctrl is None:
+                v6_scfg = SmoothBalanceConfig(
+                    vis_lag_steps=max(0, int(self.vis_delay_range[0] if self.vis_delay_range[0] == self.vis_delay_range[1] else 2)),
+                    act_lag_steps=max(1, int(round(0.5 * (self.min_latency + self.max_latency)))),
+                    max_tilt_deg=max(float(math.degrees(self.wrist_tilt_max_rad)), 17.0),
+                )
+                self._v6_smooth_ctrl = SmoothWristPDController(v6_scfg)
+            p_s0, vis_s0, seq_s0 = self._last_seen_packet
+            q_anchor_believed = self._q_home_target.copy()
+            q_anchor_believed[3:5] = self._q_home_target[3:5] - (d.qpos[self.q_adr][3:5] - self._q_believed_home[3:5])
+            self._v6_smooth_ctrl.reset(
+                q_home_deg=np.rad2deg(self._q_believed_home),
+                q_anchor_target_deg=np.rad2deg(q_anchor_believed),
+                init_ball_uv_norm=p_s0 if vis_s0 else None,
+                vis_seq=seq_s0,
+                blade_scale_ratio=self._ep_blade_scale_ratio,
+            )
+
+        return self._obs(), self._info(critic_obs=self.privileged_critic_obs())
+
+    def project_ball_to_wrist_pixel(self) -> tuple[float, float, float]:
+        """Project 3D ball center into MuJoCo `wrist` camera pixel coordinates `(x_px, y_px, z_forward_m)`."""
+        cam_pos = self.d.cam_xpos[self.cam_id]
+        cam_R = self.d.cam_xmat[self.cam_id].reshape(3, 3)
+        p_cam = cam_R.T @ (self.d.xpos[self.ball_body] - cam_pos)
+        z_fwd = float(-p_cam[2])
+        if z_fwd <= 0.010:
+            return -1.0, -1.0, z_fwd
+        h_px, w_px = float(self.image_hw[0]), float(self.image_hw[1])
+        fovy_rad = math.radians(float(self.m.cam_fovy[self.cam_id]))
+        fy = 0.5 * h_px / math.tan(0.5 * fovy_rad)
+        x_px = 0.5 * w_px + fy * (float(p_cam[0]) / z_fwd)
+        y_px = 0.5 * h_px - fy * (float(p_cam[1]) / z_fwd)
+        return x_px, y_px, z_fwd
+
+    def _check_wrist_frustum_visible(self) -> bool:
+        """True iff 3D ball center projects inside the wrist camera frustum with top-edge margin `y_px >= 4.0`."""
+        x_px, y_px, z_fwd = self.project_ball_to_wrist_pixel()
+        h_px, w_px = float(self.image_hw[0]), float(self.image_hw[1])
+        return (z_fwd > 0.010) and (0.0 <= x_px < w_px) and (4.0 <= y_px < h_px)
+
+    def _step_vision_pipeline(self, allow_drop: bool = True, allow_height_occl: bool = True) -> None:
+        """Sample camera (with optional 12-30 Hz async frame hold & frustum clip) and push through `_vis_delay_buf`."""
+        if self.async_vis_hz_range is not None:
+            self._vis_phase_acc += self._ep_vis_hz / 30.0
+            is_new_cam_capture = self._vis_phase_acc >= 1.0 - 1e-9
+            if is_new_cam_capture:
+                self._vis_phase_acc -= math.floor(self._vis_phase_acc + 1e-9)
+        else:
+            is_new_cam_capture = True
+
+        if is_new_cam_capture:
+            self._vis_seq_counter += 1
+            if self.ball_noise > 0.0:
+                p_new, vis_new = self._sample_noisy_ball_meas(allow_drop=allow_drop, allow_height_occl=allow_height_occl)
+            else:
+                u_c, w_c, _, _ = self.ball_in_blade()
+                p_new = np.array([u_c / self.blade_radius, w_c / self.blade_radius], dtype=np.float64)
+                vis_new = self._check_wrist_frustum_visible() if self.wrist_frustum_clip else True
+            self._last_cam_sample = (p_new.copy(), bool(vis_new), self._vis_seq_counter)
+
+        p_cap, vis_cap, seq_cap = self._last_cam_sample
+        self._ingest_ball_measurement(p_cap, vis_cap, vis_seq=seq_cap)
+
+    def _ingest_ball_measurement(self, p_norm: np.ndarray, visible: bool, *, vis_seq: int | None = None) -> None:
+        use_seq = vis_seq is not None and (self._is_v6_task_space or self.async_vis_hz_range is not None)
+        if self._vis_delay > 0:
+            if use_seq:
+                self._vis_delay_buf.append((np.asarray(p_norm, dtype=np.float64).copy(), bool(visible), int(vis_seq)))
+            else:
+                self._vis_delay_buf.append((np.asarray(p_norm, dtype=np.float64).copy(), bool(visible)))  # type: ignore[arg-type]
+            item = self._vis_delay_buf.pop(0)
+            if len(item) == 2:
+                p_del, vis_del = item  # type: ignore[misc]
+                seq_del = int(vis_seq) if vis_seq is not None else (self._vis_seq_counter + 1)
+            else:
+                p_del, vis_del, seq_del = item
+        else:
+            p_del = np.asarray(p_norm, dtype=np.float64).copy()
+            vis_del = bool(visible)
+            seq_del = int(vis_seq) if vis_seq is not None else (self._vis_seq_counter + 1)
+
+        self._last_seen_packet = (p_del.copy(), bool(vis_del), int(seq_del))
+        if use_seq:
+            self._ticks_since_fresh_vis += 1
+            if self._last_ingested_seq is None or int(seq_del) != self._last_ingested_seq:
+                self._last_ingested_seq = int(seq_del)
+                dt_vis = max(1.0 / 30.0, self._ticks_since_fresh_vis * (1.0 / 30.0))
+                self._ticks_since_fresh_vis = 0
+                self._ball_obs = self._fd.update(p_del, visible=vis_del, dt=dt_vis)
+            elif not vis_del:
+                self._ball_obs = self._fd.update(np.zeros(2), visible=False)
+        else:
+            self._ball_obs = self._fd.update(p_del, visible=vis_del)
+
+    def _sample_noisy_ball_meas(self, allow_drop: bool = True, allow_height_occl: bool = True) -> tuple[np.ndarray, bool]:
+        if self.wrist_frustum_clip and not self._check_wrist_frustum_visible():
+            return np.zeros(2, dtype=np.float64), False
         if allow_drop and self._edge_occl_left > 0:
             self._edge_occl_left -= 1
-            self._ball_obs = self._fd.update(np.zeros(2), visible=False)
-            return
+            return np.zeros(2, dtype=np.float64), False
         if allow_drop and self.ball_drop_prob > 0.0 and self.rng.uniform() < self.ball_drop_prob * self.dr_scale:
-            self._ball_obs = self._fd.update(np.zeros(2), visible=False)
-            return
+            return np.zeros(2, dtype=np.float64), False
         u, w, h, _ = self.ball_in_blade()
-        # V3: simulate realistic 1-4 frame far-rim / top-clip brief occlusion bursts
         if allow_drop and self.v3_edge_sim2real and w > 0.048 and self.rng.uniform() < 0.06 * self.dr_scale:
             self._edge_occl_left = int(self.rng.integers(1, 4))
-            self._ball_obs = self._fd.update(np.zeros(2), visible=False)
-            return
+            return np.zeros(2, dtype=np.float64), False
         h_gap = max(0.0, h - self.ball_radius)
         b = self._bn
         if self.parallax_noise and self.drop_max_height_m > 0.005:
-            if allow_height_occl and h_gap > b.get("h_occl", 0.028):
-                self._ball_obs = self._fd.update(np.zeros(2), visible=False)
-                return
+            if allow_height_occl and (not self.wrist_frustum_clip) and h_gap > b.get("h_occl", 0.028):
+                return np.zeros(2, dtype=np.float64), False
             w = float(np.clip(w + b.get("par_w", 1.75) * h_gap, -1.25 * self.blade_radius, 1.25 * self.blade_radius))
             u = float(np.clip(u + b.get("par_u", 0.0) * h_gap, -1.25 * self.blade_radius, 1.25 * self.blade_radius))
         p = (
@@ -888,22 +1138,127 @@ class CN2DirectGraspEnv(gym.Env):
             + b["ou"]
             + self.rng.normal(0.0, 1.0, 2) * BN_WHITE_V2 * b["k"]
         )
-        self._ball_obs = self._fd.update(p, visible=True)
+        return p, True
+
+    def _update_noisy_ball(self, allow_drop: bool = True, allow_height_occl: bool = True) -> None:
+        p, vis = self._sample_noisy_ball_meas(allow_drop=allow_drop, allow_height_occl=allow_height_occl)
+        self._ingest_ball_measurement(p, vis)
+
+    def _compute_2dof_wrist_pd_rad(self) -> np.ndarray:
+        """Analytical smooth 2-DoF wrist-tilt PD base (uses delayed _ball_obs with latency lead + soft deadband)."""
+        u_m = float(self._ball_obs[0]) * self.blade_radius
+        w_m = float(self._ball_obs[1]) * self.blade_radius
+        vu_mps = float(self._ball_obs[2]) * 0.5
+        vw_mps = float(self._ball_obs[3]) * 0.5
+        tau_pred = 0.08
+        u_pred = u_m + tau_pred * vu_mps
+        w_pred = w_m + tau_pred * vw_mps
+        db_m = 0.004
+        u_err = math.copysign(max(0.0, abs(u_pred) - db_m), u_pred)
+        w_err = math.copysign(max(0.0, abs(w_pred) - db_m), w_pred)
+        theta_u = float(np.clip(1.65 * u_err + 0.70 * vu_mps, -self.wrist_tilt_max_rad, self.wrist_tilt_max_rad))
+        theta_w = float(np.clip(1.65 * w_err + 0.70 * vw_mps, -self.wrist_tilt_max_rad, self.wrist_tilt_max_rad))
+        dq_raw = self._wrist_tilt_pinv @ np.array([theta_u, theta_w], dtype=np.float64)
+        dq_raw = np.clip(dq_raw, -self.wrist_tilt_max_rad, self.wrist_tilt_max_rad)
+        self._dq_pd_lpf = 0.65 * self._dq_pd_lpf + 0.35 * dq_raw
+        return self._dq_pd_lpf.copy()
 
     def step(self, action):
-        a = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-        self._delay_buf.append(a)
-        a_applied = self._delay_buf.pop(0)
-        q_unclipped = self._q_target + a_applied * self.action_scale
+        a_raw = np.clip(np.asarray(action, dtype=np.float64).ravel()[: self.act_dim], -1.0, 1.0)
+        use_2dof = (not self._is_v6_task_space) and (self.wrist_2dof_mode or (self.residual_pd_scale > 0.0))
+        if use_2dof:
+            a_raw = a_raw.copy()
+            a_raw[:3] = 0.0
+        if self.action_lpf_alpha < 1.0:
+            self._a_lpf = (1.0 - self.action_lpf_alpha) * self._a_lpf + self.action_lpf_alpha * a_raw
+            a = self._a_lpf.copy()
+        else:
+            self._a_lpf = a_raw.copy()
+            a = a_raw.copy()
+
+        a_hist_5 = np.zeros(5, dtype=np.float64)
+        if self._is_v6_task_space:
+            from rl_v2.control_contract import BladeTaskCommand
+            from rl_v2.harness.state_machine import clip_arm_joints_deg
+
+            if len(self._q_cmd_delay_buf) != self._action_delay:
+                self._q_cmd_delay_buf = [self._q_target.copy() for _ in range(self._action_delay)]
+            p_seen, vis_seen, seq_seen = self._last_seen_packet
+            q_meas_cur = self.d.qpos[self.q_adr].copy()
+            q_uncal_err = self._q_true_home - self._q_believed_home
+            q_meas_believed_deg = np.rad2deg(q_meas_cur - q_uncal_err)
+
+            if self.control_space == "wrist_2dof_direct":
+                t_direct = a * self.wrist_tilt_max_rad
+                self._v6_smooth_ctrl.step(
+                    q_meas_deg=q_meas_believed_deg,
+                    ball_uv_norm=p_seen,
+                    ball_visible=vis_seen,
+                    dt_s=1.0 / 30.0,
+                    vis_seq=seq_seen,
+                    blade_scale_ratio=self._ep_blade_scale_ratio,
+                )
+                q_raw_believed = self._v6_smooth_ctrl.mapper.map_command(
+                    BladeTaskCommand(theta_u_rad=float(t_direct[0]), theta_w_rad=float(t_direct[1]), freeze_arm=True),
+                    np.deg2rad(q_meas_believed_deg),
+                )
+                self._v6_smooth_ctrl.last_task_cmd_uw_rad = t_direct.copy()
+                self._v6_smooth_ctrl.ekf._cmd_tilt_queue[-1] = t_direct.copy()
+                q_next_believed_deg = clip_arm_joints_deg(np.rad2deg(q_raw_believed))
+                q_cmd_now = np.deg2rad(q_next_believed_deg) + q_uncal_err
+                q_cmd_now[:3] = self._q_home_target[:3]
+                a_hist_5[3:5] = np.array([a[1], a[0]], dtype=np.float64)
+            else:
+                res_tilt_uw = self.residual_gain * math.radians(self.residual_max_deg) * a
+                q_smooth_deg, a_eq, _ = self._v6_smooth_ctrl.step(
+                    q_meas_deg=q_meas_believed_deg,
+                    ball_uv_norm=p_seen,
+                    ball_visible=vis_seen,
+                    dt_s=1.0 / 30.0,
+                    vis_seq=seq_seen,
+                    blade_scale_ratio=self._ep_blade_scale_ratio,
+                    residual_tilt_uw_rad=res_tilt_uw,
+                )
+                q_next_believed_deg = clip_arm_joints_deg(q_smooth_deg)
+                q_cmd_now = np.deg2rad(q_next_believed_deg) + q_uncal_err
+                q_cmd_now[:3] = self._q_home_target[:3]
+                a_hist_5 = a_eq
+            # Combine base + RL command BEFORE actuator transport delay queue (zero 0-tick PD cheat!)
+            self._q_cmd_delay_buf.append(q_cmd_now)
+            q_unclipped = self._q_cmd_delay_buf.pop(0)
+        elif use_2dof:
+            # Combine dq_pd + dq_res BEFORE _delay_buf so analytical PD base experiences identical act_delay!
+            if self.residual_pd_scale > 0.0:
+                dq_pd = self._compute_2dof_wrist_pd_rad()
+                dq_res = np.clip(a[3:5], -1.0, 1.0) * self.residual_pd_scale
+                dq_w_now = np.clip(dq_pd + dq_res, -self.wrist_tilt_max_rad, self.wrist_tilt_max_rad)
+            else:
+                dq_w_now = np.clip(a[3:5], -1.0, 1.0) * self.wrist_tilt_max_rad
+            dq_5_now = np.array([0.0, 0.0, 0.0, dq_w_now[0], dq_w_now[1]], dtype=np.float64)
+            self._delay_buf.append(dq_5_now)
+            dq_5_applied = self._delay_buf.pop(0)
+            q_unclipped = self._q_home_target.copy()
+            q_unclipped[3:5] = self._q_home_target[3:5] + dq_5_applied[3:5]
+            a_hist_5 = a.copy()
+        else:
+            self._delay_buf.append(a)
+            a_applied = self._delay_buf.pop(0)
+            q_unclipped = self._q_target + a_applied * self.action_scale
+            a_hist_5 = a.copy()
         self._q_target = np.clip(q_unclipped, self.q_lo, self.q_hi)
         if q_unclipped[3] >= self.q_hi[3] - 1e-3 or q_unclipped[3] <= self.q_lo[3] + 1e-3:
             self._wrist_clip_steps += 1
 
-        # V3 STS3215 gear backlash / deadband DR (0..1.0 deg): small commands inside deadband hold previous target
+        # STS3215 gear backlash / hysteresis deadband DR: small reversals inside deadband hold previous motor target
         if self._deadband_rad > 1e-6:
             diff = self._q_target - self._q_cmd_applied
-            moved = np.abs(diff) >= self._deadband_rad
-            self._q_cmd_applied = np.where(moved, self._q_target - np.sign(diff) * (0.5 * self._deadband_rad), self._q_cmd_applied)
+            if self.backlash_deg_range[1] > 0.0:
+                half_db = 0.5 * self._deadband_rad
+                moved = np.abs(diff) > half_db
+                self._q_cmd_applied = np.where(moved, self._q_target - np.sign(diff) * half_db, self._q_cmd_applied)
+            else:
+                moved = np.abs(diff) >= self._deadband_rad
+                self._q_cmd_applied = np.where(moved, self._q_target - np.sign(diff) * (0.5 * self._deadband_rad), self._q_cmd_applied)
             q_ctrl = self._q_cmd_applied
         else:
             q_ctrl = self._q_target
@@ -922,16 +1277,32 @@ class CN2DirectGraspEnv(gym.Env):
 
         sat_hit = False
         peak_elbow_ratio = 0.0
+        use_bemf = self.back_emf_omega_nl_rad_s is not None and self.back_emf_omega_nl_rad_s > 0.1
+        omega_nl = float(self.back_emf_omega_nl_rad_s or 4.4)
         for _ in range(self.n_substeps):
+            if use_bemf:
+                qd_sub = self.d.qvel[self.v_adr]
+                aid_scale = np.clip(1.0 - np.abs(qd_sub) / omega_nl, 0.08, 1.0)
+                cap = self._torque_cap_nm
+                self.m.actuator_forcerange[self.act_ids, 0] = np.where(qd_sub < -1e-4, -cap * aid_scale, -cap)
+                self.m.actuator_forcerange[self.act_ids, 1] = np.where(qd_sub > 1e-4, cap * aid_scale, cap)
             mujoco.mj_step(self.m, self.d)
             e_ratio = abs(float(self.d.actuator_force[self.act_ids[2]])) / max(1e-3, self._torque_cap_nm)
             if e_ratio > peak_elbow_ratio:
                 peak_elbow_ratio = e_ratio
             if e_ratio >= 0.98:
                 sat_hit = True
+        if use_bemf:
+            self.m.actuator_forcerange[self.act_ids, 0] = -self._torque_cap_nm
+            self.m.actuator_forcerange[self.act_ids, 1] = self._torque_cap_nm
         if sat_hit:
             self._elbow_sat_steps += 1
         self.t += 1
+        qd_raw = self.d.qvel[self.v_adr]
+        if self.qd_ema_alpha < 1.0:
+            self._qd_ema = (1.0 - self.qd_ema_alpha) * self._qd_ema + self.qd_ema_alpha * qd_raw
+        else:
+            self._qd_ema = qd_raw.copy()
 
         u, w, h, speed = self.ball_in_blade()
         dist = float(math.hypot(u, w))
@@ -956,25 +1327,23 @@ class CN2DirectGraspEnv(gym.Env):
             if is_settled_tick:
                 self._settled_last_90 += 1
 
-        # Track steady-state 5V anti-chatter metrics (always recorded for fair V2 vs V3 head-to-head comparison!)
-        act_delta_sq = float(np.mean((a - self._prev_action) ** 2))
-        act_norm_sq = float(np.mean(a ** 2))
+        # Track steady-state 5V anti-chatter metrics (penalize pre-LPF raw action deltas too in V6!)
+        act_delta_sq = float(np.mean((a_raw - self._prev_raw_action) ** 2)) if self._is_v6_task_space else float(np.mean((a - self._prev_action) ** 2))
+        act_norm_sq = float(np.mean(a_raw ** 2)) if self._is_v6_task_space else float(np.mean(a ** 2))
         if dist < 0.025 and h_gap < 0.010:
             self._settled_act_delta_sq += act_delta_sq
             self._settled_act_norm_sq += act_norm_sq
             self._settled_act_ticks += 1
 
         # Dense anti-juggling reward (return-scale matched to V2 so warm-start critic stays rock-steady!)
+        a_pen = a_raw if self._is_v6_task_space else a
+        a_prev_pen = self._prev_raw_action if self._is_v6_task_space else self._prev_action
         if self.v3_edge_sim2real:
             if self.v3_quiet_5v:
-                # Calibrated 5V Quiet + Elbow-Headroom specialist:
-                # Keeps edge-save agility when dist > 38 mm, strongly damps 15 Hz bang-bang chatter inside center
-                # (dist < 34 mm, h_gap < 10 mm), and penalizes elbow torque saturation (>= 80% 5V cap).
                 quiet_alpha = float(np.clip((0.036 - dist) / 0.016, 0.0, 1.0)) if (h_gap < 0.010 and abs(v_n) < 0.14) else 0.0
-                w_smooth = 0.015 + 0.050 * quiet_alpha  # 0.015 edge -> 0.065 calm center
+                w_smooth = 0.015 + 0.050 * quiet_alpha
                 w_quiet = 0.025 * quiet_alpha
             else:
-                # Agile edge-recovery track: velocity-gated gentle center smoothing
                 dist_gate = float(np.clip((0.028 - dist) / 0.012, 0.0, 1.0))
                 vel_gate = float(np.clip((0.10 - v_horiz) / 0.05, 0.0, 1.0))
                 quiet_alpha = (dist_gate * vel_gate) if (h_gap < 0.008 and abs(v_n) < 0.10) else 0.0
@@ -984,22 +1353,20 @@ class CN2DirectGraspEnv(gym.Env):
                 (1.0 - min(dist / (self.blade_radius * 1.12), 1.0))
                 - 0.05 * v_horiz
                 - 0.16 * min(abs(v_n), 2.0)
-                - w_smooth * float(np.sum((a - self._prev_action) ** 2))
-                - w_quiet * float(np.sum(a ** 2))
+                - w_smooth * float(np.sum((a_pen - a_prev_pen) ** 2))
+                - w_quiet * float(np.sum(a_pen ** 2))
             )
             if self.v3_quiet_5v:
-                # Explicit 5V elbow torque headroom shaping (pushes elbow_sat_pct well below < 20% gate!)
                 if peak_elbow_ratio > 0.78:
                     reward -= 0.20 * ((peak_elbow_ratio - 0.78) / 0.22) ** 2
                 if sat_hit:
                     reward -= 0.12
-            # Inward radial-velocity recovery guidance whenever ball is in outer danger zone (dist > 38 mm)
             if dist > 0.038:
                 v_radial = (u * v_u + w * v_w) / max(1e-6, dist)
                 reward += 0.22 * float(np.clip(-v_radial / 0.25, -1.0, 1.0))
             if self.t >= 10:
                 reward -= 0.30 * min(max(0.0, h_gap - 0.004) / 0.04, 1.5)
-            if is_settled_tick and dist < 0.025 and float(np.linalg.norm(a - self._prev_action)) < (0.35 if self.v3_quiet_5v else 0.45):
+            if is_settled_tick and dist < 0.025 and float(np.linalg.norm(a_pen - a_prev_pen)) < (0.35 if self.v3_quiet_5v else 0.45):
                 reward += 0.12 if self.v3_quiet_5v else 0.10
             elif is_settled_tick and dist < 0.035:
                 reward += 0.06
@@ -1008,7 +1375,7 @@ class CN2DirectGraspEnv(gym.Env):
                 (1.0 - min(dist / self.blade_radius, 1.0))
                 - 0.05 * v_horiz
                 - 0.16 * min(abs(v_n), 2.0)
-                - 0.01 * float(np.sum((a - self._prev_action) ** 2))
+                - 0.01 * float(np.sum((a_pen - a_prev_pen) ** 2))
             )
             if self.t >= 10:
                 reward -= 0.30 * min(max(0.0, h_gap - 0.004) / 0.04, 1.5)
@@ -1021,13 +1388,18 @@ class CN2DirectGraspEnv(gym.Env):
 
         if self.ball_noise > 0.0:
             self._bn["ou"] = BN_A * self._bn["ou"] + math.sqrt(1.0 - BN_A * BN_A) * self.rng.normal(0.0, 1.0, 2) * BN_OU_V2 * self._bn["k"]
+        if self._is_v6_task_space or self.async_vis_hz_range is not None:
+            self._step_vision_pipeline(allow_drop=True, allow_height_occl=True)
+        elif self.ball_noise > 0.0:
             self._update_noisy_ball(allow_drop=True)
         else:
-            self._ball_obs = self._fd.update(np.array([u / self.blade_radius, w / self.blade_radius]), visible=True)
+            vis_det = self._check_wrist_frustum_visible() if self.wrist_frustum_clip else True
+            self._ingest_ball_measurement(np.array([u / self.blade_radius, w / self.blade_radius]), vis_det)
 
         self._prev_action = a
+        self._prev_raw_action = a_raw.copy()
         self._hist = np.roll(self._hist, 1, axis=0)
-        self._hist[0] = a
+        self._hist[0] = a_hist_5
 
         # Strict physical termination vs external time truncation (allow initial vertical drop height <= 0.22 m)
         h_hi_limit = 0.22 if self.t < 20 else 0.145
@@ -1065,6 +1437,7 @@ class CN2DirectGraspEnv(gym.Env):
             bad_qacc=bad,
             is_success=success,
             latency=self._action_delay,
+            vis_delay=self._vis_delay,
             grasp_tilt_deg=self._grasp_tilt_deg,
             torque_cap_nm=self._torque_cap_nm,
             elbow_sat_ratio=self._elbow_sat_steps / max(1, self.t),
@@ -1072,6 +1445,7 @@ class CN2DirectGraspEnv(gym.Env):
             settled_action_delta_rms=round(settled_act_delta_rms, 4),
             settled_action_norm_rms=round(settled_act_norm_rms, 4),
             settled_action_ticks=int(self._settled_act_ticks),
+            critic_obs=self.privileged_critic_obs(),
         )
 
     def render_wrist_rgb(self) -> np.ndarray:
@@ -1092,14 +1466,66 @@ class CN2DirectGraspEnv(gym.Env):
                 img = img + self.rng.normal(0.0, sig, img.shape)
         return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
+    def privileged_critic_obs(self) -> np.ndarray:
+        """Build 32-D zero-delay ground-truth privileged observation for asymmetric PPO critic."""
+        u, w, h, _ = self.ball_in_blade()
+        h_gap = max(0.0, h - self.ball_radius)
+        _, n_ax, u_ax, w_ax = self.blade_frame()
+        site_v6 = np.zeros(6, dtype=np.float64)
+        mujoco.mj_objectVelocity(self.m, self.d, mujoco.mjtObj.mjOBJ_SITE, self.blade_site, site_v6, 0)
+        rel_vel = self.d.qvel[self.ball_vadr : self.ball_vadr + 3] - site_v6[3:6]
+        vu = float(rel_vel @ u_ax)
+        vw = float(rel_vel @ w_ax)
+        vn = float(rel_vel @ n_ax)
+        spin = self.d.qvel[self.ball_vadr + 3 : self.ball_vadr + 6] * 0.05
+        q_cur = self.d.qpos[self.q_adr]
+        q_off = (q_cur - self.ep_home_q) / 0.25
+        qd_gt = self.d.qvel[self.v_adr] * 0.10
+        w_lag = (self._q_target[3:5] - q_cur[3:5]) / 0.20
+        a2 = self._a_lpf[:2] if self._a_lpf.size >= 2 else np.zeros(2, dtype=np.float64)
+        dr_vec = np.array(
+            [
+                float(self._action_delay) / 4.0,
+                float(self._vis_delay) / 4.0,
+                math.degrees(float(self._deadband_rad)),
+                float(self._torque_cap_nm) - 1.0,
+                float(self.m.geom_friction[self.blade_geom, 0]) - 0.6,
+                float(self.m.geom_solref[self.blade_geom, 1]),
+            ],
+            dtype=np.float64,
+        )
+        return np.concatenate(
+            [
+                np.array([u / self.blade_radius, w / self.blade_radius, h_gap / 0.10], dtype=np.float64),
+                np.array([vu / 0.5, vw / 0.5, vn / 1.0], dtype=np.float64),
+                spin,
+                np.array([float(u_ax[2]), float(w_ax[2]), float(n_ax[2]) - 1.0], dtype=np.float64),
+                q_off,
+                qd_gt,
+                w_lag,
+                a2,
+                dr_vec,
+            ]
+        ).astype(np.float32)
+
     def controller_obs(self, ball_obs_override: np.ndarray | None = None) -> np.ndarray:
-        """Build 34-D controller observation (same layout in sim training, visual eval, and hardware)."""
+        """Build deployable controller observation (20-D task-space in V6, 34-D joint-space in legacy V2-V5)."""
+        if self._is_v6_task_space and ball_obs_override is None:
+            _, vis_seen, _ = self._last_seen_packet
+            q_uncal_err = self._q_true_home - self._q_believed_home
+            q_meas_believed_deg = np.rad2deg(self.d.qpos[self.q_adr] - q_uncal_err)
+            qd_use = self._qd_ema if self.qd_ema_alpha < 1.0 else self.d.qvel[self.v_adr]
+            return self._v6_smooth_ctrl.build_obs_20(
+                q_meas_deg=q_meas_believed_deg,
+                qd_ema_rad_s=qd_use,
+                ball_visible=bool(vis_seen),
+                blade_scale_ratio=self._ep_blade_scale_ratio,
+            )
         q_off = (self.d.qpos[self.q_adr] - self.ep_home_q) / 0.2
-        qd = self.d.qvel[self.v_adr] * 0.1
+        qd = (self._qd_ema if self.qd_ema_alpha < 1.0 else self.d.qvel[self.v_adr]) * 0.1
         if ball_obs_override is not None:
             ball = np.asarray(ball_obs_override, dtype=np.float64)
         else:
-            # Always use FdVelV2 relative blade-frame velocity (identical contract across ball_noise=0, >0, vision, hardware!)
             ball = self._ball_obs
         return np.concatenate([ball, q_off, qd, self._hist.ravel()]).astype(np.float32)
 

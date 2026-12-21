@@ -12,14 +12,16 @@ import contextlib
 import glob
 import json
 import os
+import re
 import select
 import stat
+import statistics
 import struct
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 try:
     import fcntl  # type: ignore[import-not-found]
@@ -168,7 +170,7 @@ def auto_discover_calibration_dir(role: str, robot_id: str) -> Path | None:
 
 
 def auto_discover_cameras_json() -> Path | None:
-    """Locate existing cameras.json config with wrist/top camera bindings."""
+    """Locate existing cameras.json config with wrist/top/side camera bindings."""
     parent_code = REPO_ROOT.parent
     candidates = [
         REPO_ROOT / "configs" / "cameras.json",
@@ -180,6 +182,201 @@ def auto_discover_cameras_json() -> Path | None:
         if p.is_file():
             return p
     return None
+
+
+def load_camera_specs(cam_path: Path | None) -> tuple[dict[str, dict[str, Any]], str]:
+    """Parse cameras.json into normalized `{"wrist", "top", "side"}` camera spec dicts.
+
+    Supports both flat schemas (`{"wrist": {...}, "top": {...}, "side": {...}}`) and
+    nested `{"cameras": {...}}` schemas (e.g. `alice-sorting-factory`), and maps
+    `"main"` / `"front"` aliases to `"side"` when `"side"` is not explicitly present.
+    Non-V4L2 browser/virtual entries (`index_or_path == "browser"`) are ignored.
+    """
+    if cam_path is None or not cam_path.is_file():
+        return {}, "未找到 cameras.json 配置文件"
+    try:
+        raw = json.loads(cam_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {}, f"cameras.json 解析失败：{exc}"
+    if not isinstance(raw, dict):
+        return {}, "cameras.json 顶层必须是 JSON 对象"
+
+    src_map = raw.get("cameras") if isinstance(raw.get("cameras"), dict) else raw
+    if not isinstance(src_map, dict):
+        return {}, "cameras.json cameras 字段必须是 JSON 对象"
+
+    def _valid_spec(val: Any) -> dict[str, Any] | None:
+        if not isinstance(val, dict):
+            return None
+        idx_path = val.get("index_or_path")
+        if idx_path is None:
+            return None
+        sval = str(idx_path).strip()
+        if not sval or sval.lower() in ("browser", "none", "null"):
+            return None
+        spec = dict(val)
+        spec["index_or_path"] = idx_path
+        return spec
+
+    out: dict[str, dict[str, Any]] = {}
+    for role in ("wrist", "top", "side"):
+        sp = _valid_spec(src_map.get(role))
+        if sp is not None:
+            out[role] = sp
+    if "side" not in out:
+        for alias in ("main", "front", "desk", "obs", "side_cam"):
+            sp = _valid_spec(src_map.get(alias))
+            if sp is not None:
+                out["side"] = sp
+                break
+    return out, ""
+
+
+_BY_PATH_USB_RE = re.compile(r"((?:pci|platform)-[^/]*?-usb-\d+):(\d+(?:\.\d+)*)")
+_SYSFS_USB_CHAIN_RE = re.compile(r"/(usb\d+)/(\d+-\d+(?:\.\d+)*)")
+
+
+def _resolve_usb_port_signature(
+    raw_or_real: str | None,
+    *,
+    by_path_dirs: Sequence[Path] = (Path("/dev/v4l/by-path"), Path("/dev/serial/by-path")),
+    sysfs_root: Path = Path("/sys/class"),
+) -> dict[str, str] | None:
+    """Resolve a V4L2 or tty device binding to its physical USB root port & hub chain (strictly read-only).
+
+    Never opens `/dev/video*` or `/dev/ttyACM*`; inspects only path strings, `/dev/*/by-path` symlinks,
+    and `/sys/class/{video4linux,tty}` symlinks.
+    """
+    val = (raw_or_real or "").strip()
+    if not val:
+        return None
+
+    candidates: list[str] = [val]
+    real = os.path.realpath(val) if os.path.exists(val) else val
+    if real not in candidates:
+        candidates.append(real)
+
+    # Scan /dev/v4l/by-path & /dev/serial/by-path symlinks matching real target
+    for bdir in by_path_dirs:
+        if not bdir.is_dir():
+            continue
+        try:
+            for entry in sorted(bdir.iterdir()):
+                try:
+                    if os.path.realpath(str(entry)) == real:
+                        candidates.append(entry.name)
+                except OSError:
+                    continue
+        except OSError:
+            continue
+
+    for cand in candidates:
+        m = _BY_PATH_USB_RE.search(cand)
+        if m:
+            ctrl_prefix, chain = m.group(1), m.group(2)
+            parts = chain.split(".")
+            root_port = f"{ctrl_prefix}:{parts[0]}"
+            parent_hub = f"{ctrl_prefix}:{'.'.join(parts[:-1])}" if len(parts) > 1 else root_port
+            return {
+                "root_port": root_port,
+                "parent_hub": parent_hub,
+                "port_chain": f"{ctrl_prefix}:{chain}",
+                "short_hub": f"usb-{parts[0]}" + (f".{'.'.join(parts[1:-1])}" if len(parts) > 2 else ""),
+            }
+
+    # Sysfs fallback for bare /dev/videoN or /dev/ttyACMN when /dev/*/by-path is absent
+    base = os.path.basename(real)
+    for sub in ("video4linux", "tty"):
+        sys_dev = sysfs_root / sub / base / "device"
+        if sys_dev.exists():
+            try:
+                sys_real = os.path.realpath(str(sys_dev))
+            except OSError:
+                continue
+            matches = list(_SYSFS_USB_CHAIN_RE.finditer(sys_real))
+            if matches:
+                bus_id = matches[-1].group(1)
+                deepest = matches[-1].group(2)  # e.g. "1-4.2.4.1"
+                bus_num, _, chain = deepest.partition("-")
+                parts = chain.split(".") if chain else [deepest]
+                root_port = f"{bus_id}:{bus_num}-{parts[0]}"
+                parent_hub = f"{bus_id}:{bus_num}-{'.'.join(parts[:-1])}" if len(parts) > 1 else root_port
+                return {
+                    "root_port": root_port,
+                    "parent_hub": parent_hub,
+                    "port_chain": f"{bus_id}:{deepest}",
+                    "short_hub": f"{bus_id}/{bus_num}-{parts[0]}",
+                }
+    return None
+
+
+def detect_wrist_usb_hub_sharing(
+    wrist_dev: str | None,
+    peer_devs: Mapping[str, str | None],
+    *,
+    by_path_dirs: Sequence[Path] = (Path("/dev/v4l/by-path"), Path("/dev/serial/by-path")),
+    sysfs_root: Path = Path("/sys/class"),
+) -> dict[str, Any]:
+    """Detect whether `wrist` shares a USB root port / external hub with `top`, `side`, or `ttyACM*`."""
+    w_sig = _resolve_usb_port_signature(wrist_dev, by_path_dirs=by_path_dirs, sysfs_root=sysfs_root)
+    if w_sig is None:
+        return {
+            "checked": False,
+            "shared": False,
+            "wrist_port_chain": "",
+            "shared_peers": [],
+            "current_value": "未解析到物理 USB 拓扑（虚拟节点或非 USB 设备）",
+            "fix_hint_zh": "",
+        }
+
+    role_zh = {
+        "top": "顶摄(Top)",
+        "side": "侧摄(Side)",
+        "follower": "从臂串口(Follower)",
+        "leader": "主臂串口(Leader)",
+    }
+    shared_peers: list[str] = []
+    same_downstream_hub = False
+    for role, p_dev in peer_devs.items():
+        if not p_dev:
+            continue
+        p_sig = _resolve_usb_port_signature(p_dev, by_path_dirs=by_path_dirs, sysfs_root=sysfs_root)
+        if p_sig is None:
+            continue
+        # Ignore self if two bindings point to the exact same USB interface/device
+        if p_sig["port_chain"] == w_sig["port_chain"]:
+            continue
+        if p_sig["root_port"] == w_sig["root_port"]:
+            lbl = role_zh.get(role, role)
+            shared_peers.append(lbl)
+            if p_sig["parent_hub"] == w_sig["parent_hub"]:
+                same_downstream_hub = True
+
+    if shared_peers:
+        peers_txt = "、".join(shared_peers)
+        hub_kind = "同一级联 USB 集线器" if same_downstream_hub else "同一主板 USB 根端口"
+        return {
+            "checked": True,
+            "shared": True,
+            "same_downstream_hub": same_downstream_hub,
+            "wrist_port_chain": w_sig["port_chain"],
+            "shared_peers": shared_peers,
+            "current_value": f"⚠️ 腕摄与 {peers_txt} 共用{hub_kind} ({w_sig['short_hub']})",
+            "fix_hint_zh": (
+                f"检测到腕摄与 {peers_txt} 共用 USB 根总线 ({w_sig['short_hub']})，易引发 MJPG 带宽争用与 15Hz 重复帧；"
+                "建议将腕摄单独移至主板另一独立 USB 根接口（如机箱直出 USB3 口）。"
+            ),
+        }
+
+    return {
+        "checked": True,
+        "shared": False,
+        "same_downstream_hub": False,
+        "wrist_port_chain": w_sig["port_chain"],
+        "shared_peers": [],
+        "current_value": f"腕摄独占独立 USB 根端口 ({w_sig['short_hub']})",
+        "fix_hint_zh": "",
+    }
 
 
 def summarize_device_binding(raw_path: str | None) -> tuple[str, str | None, bool]:
@@ -232,16 +429,163 @@ def _query_v4l2_capture_capable(dev_real: str) -> bool:
         return True
 
 
+def evaluate_servo_bus_samples(
+    samples_by_id: dict[int, dict[str, Any]],
+    *,
+    rounds: int = 3,
+    min_voltage_v: float = 4.5,
+    gripper_hard_min_voltage_v: float = 3.6,
+    max_temp_c: int = 62,
+) -> dict[str, Any]:
+    """Evaluate 6-servo telemetry using per-servo median voltage & Option A rail/gripper tiering.
+
+    - Arm joints IDs 1..5: median voltage < `min_voltage_v` (4.5 V) -> hard block.
+    - Tip gripper ID 6: median voltage < `gripper_hard_min_voltage_v` (3.6 V) -> hard block;
+      [3.6 V, 4.5 V) -> non-blocking warning highlighting the ID 5->6 3-pin daisy-chain cable.
+    """
+    eff_rounds = max(1, int(rounds))
+    online_ids: list[int] = []
+    missing_desc: list[str] = []
+    flaky_desc: list[str] = []
+    low_volt_desc: list[str] = []
+    gripper_warn_desc: list[str] = []
+    hw_err_desc: list[str] = []
+    overheat_desc: list[str] = []
+    energized_ids: list[int] = []
+    torque_map: dict[int, bool | None] = {}
+    status_flags_map: dict[int, list[str]] = {}
+    per_servo_voltage_v: dict[int, float] = {}
+    per_servo_temp_c: dict[int, int] = {}
+    min_arm_v: float | None = None
+    min_v_seen: float | None = None
+    max_t_seen: int = 0
+
+    _err_names = {1: "voltage", 2: "angle_sensor", 4: "overheat", 8: "overcurrent", 32: "overload"}
+
+    for mid, jname, zh_name in SO101_SERVO_SPEC:
+        rec = samples_by_id.get(mid) or {}
+        ok_cnt = int(rec.get("ok_cnt", 0))
+        v_list = [float(x) for x in (rec.get("voltages_v") or [])]
+        t_list = [int(x) for x in (rec.get("temps_c") or [])]
+        last_err = int(rec.get("last_err", 0))
+        te_val = rec.get("torque_enable", None)
+
+        torque_map[mid] = (bool(te_val != 0) if te_val is not None else None)
+        if te_val is not None and te_val != 0:
+            energized_ids.append(mid)
+        flags = [nm for bit, nm in _err_names.items() if last_err & bit]
+        if last_err and not flags:
+            flags = [f"0x{last_err:02x}"]
+        status_flags_map[mid] = flags
+
+        if ok_cnt == 0:
+            missing_desc.append(f"ID {mid} ({jname}/{zh_name})")
+            continue
+
+        online_ids.append(mid)
+        if ok_cnt < eff_rounds:
+            flaky_desc.append(f"ID {mid} ({jname} 丢包 {eff_rounds - ok_cnt}/{eff_rounds})")
+        if v_list:
+            med_v = round(float(statistics.median(v_list)), 1)
+            per_servo_voltage_v[mid] = med_v
+            min_v_seen = med_v if min_v_seen is None else min(min_v_seen, med_v)
+            if mid <= 5:
+                min_arm_v = med_v if min_arm_v is None else min(min_arm_v, med_v)
+                if med_v < min_voltage_v:
+                    low_volt_desc.append(f"ID {mid} ({med_v:.1f}V)")
+            else:
+                if med_v < gripper_hard_min_voltage_v:
+                    low_volt_desc.append(f"ID {mid} ({med_v:.1f}V)")
+                elif med_v < min_voltage_v:
+                    gripper_warn_desc.append(f"ID {mid} 末端压降 ({med_v:.1f}V)")
+        if t_list:
+            med_t = int(round(float(statistics.median(t_list))))
+            per_servo_temp_c[mid] = med_t
+            max_t_seen = max(max_t_seen, med_t)
+            if med_t >= max_temp_c:
+                overheat_desc.append(f"ID {mid} ({med_t}°C)")
+        if last_err != 0:
+            hw_err_desc.append(f"ID {mid} ({jname}: {'/'.join(flags)}, err=0x{last_err:02x})")
+
+    v_detail = ", ".join(f"ID{m}={per_servo_voltage_v[m]:.1f}V" for m in sorted(per_servo_voltage_v))
+    base_meta = {
+        "online_ids": online_ids,
+        "energized_ids": energized_ids,
+        "torque_map": torque_map,
+        "status_flags_map": status_flags_map,
+        "per_servo_voltage_v": per_servo_voltage_v,
+        "per_servo_temp_c": per_servo_temp_c,
+        "min_voltage_v": min_v_seen,
+        "min_arm_voltage_v": min_arm_v,
+        "max_temp_c": max_t_seen,
+        "gripper_voltage_warning": "、".join(gripper_warn_desc),
+    }
+
+    if len(missing_desc) == 6:
+        return {
+            **base_meta,
+            "ok": False,
+            "current_value": "0/6 舵机无响应（ID 1–6 全部超时）",
+            "fix_hint_zh": "USB 串口板在线但 6 个舵机全部无回包 —— 请检查机械臂外接 5V 电源开关是否打开、供电线是否插紧！",
+        }
+    if missing_desc:
+        return {
+            **base_meta,
+            "ok": False,
+            "current_value": f"{len(online_ids)}/6 舵机在线 · 离线：{'、'.join(missing_desc)}",
+            "fix_hint_zh": f"检测到 {'、'.join(missing_desc)} 无响应，请检查该关节排线或供电后再重新检测。",
+        }
+    if low_volt_desc:
+        detail_suffix = f" · 各关节 [{v_detail}]" if v_detail else ""
+        return {
+            **base_meta,
+            "ok": False,
+            "current_value": f"总线供电电压过低：{'、'.join(low_volt_desc)} (< {min_voltage_v:.1f}V){detail_suffix}",
+            "fix_hint_zh": "机械臂 5V 外接电源未上电或存在严重压降，请检查 5V 电源与排线（也可先点击「只读体检 Dry-Run」查看 6 路实时电压）。",
+        }
+    if hw_err_desc or overheat_desc:
+        issues = hw_err_desc + overheat_desc
+        return {
+            **base_meta,
+            "ok": False,
+            "current_value": f"舵机保护告警：{'、'.join(issues)}",
+            "fix_hint_zh": "检测到舵机过温或硬件故障位告警，请先断电冷却并检查机械限位。",
+        }
+    if flaky_desc:
+        return {
+            **base_meta,
+            "ok": False,
+            "current_value": f"总线存在通信丢包：{'、'.join(flaky_desc)}",
+            "fix_hint_zh": "1 Mbps 总线存在间歇丢包，请紧固关节排线后再测。",
+        }
+
+    v_show = min_arm_v if min_arm_v is not None else min_v_seen
+    v_str = f"{v_show:.1f}V" if v_show is not None else "--V"
+    te_note = f" · 已上电 ID {energized_ids}（Manual 连接将自动卸力）" if energized_ids else " · 全臂已卸力"
+    warn_note = (
+        f" · ⚠️ {'、'.join(gripper_warn_desc)}（主轨正常，建议按紧 ID5→ID6 排线）"
+        if gripper_warn_desc
+        else ""
+    )
+    return {
+        **base_meta,
+        "ok": True,
+        "current_value": f"6/6 舵机在线 (ID 1–6 · {v_str} · 最高 {max_t_seen}°C · 0 丢包{te_note}{warn_note})",
+        "fix_hint_zh": "",
+    }
+
+
 def probe_so101_servo_bus(
     serial_real: str,
     *,
     rounds: int = 3,
     min_voltage_v: float = 4.5,
+    gripper_hard_min_voltage_v: float = 3.6,
     max_temp_c: int = 62,
 ) -> dict[str, Any]:
     """Strictly read-only passive 1 Mbps Feetech STS3215 telemetry probe across IDs 1..6.
 
-    NEVER enables torque and NEVER writes any register (only READ 0x38..0x3F telemetry).
+    NEVER enables torque and NEVER writes any register (only READ 0x38..0x3F & 0x28 telemetry).
     Guarded by `S_ISCHR` so synthetic unit-test files pass without invoking termios.
     """
     try:
@@ -290,6 +634,7 @@ def probe_so101_servo_bus(
             lfd = None
             return {
                 "ok": False,
+                "port_locked": True,
                 "current_value": "串口已被其他进程独占锁定",
                 "fix_hint_zh": "检测到另一进程正在持有 SO-101 串口锁，请先关闭其他遥操/控制脚本后再点重新检测。",
                 "online_ids": [],
@@ -329,25 +674,13 @@ def probe_so101_servo_bus(
                         buf.extend(chunk)
                 return bytes(buf)
 
-            online_ids: list[int] = []
-            missing_desc: list[str] = []
-            flaky_desc: list[str] = []
-            low_volt_desc: list[str] = []
-            hw_err_desc: list[str] = []
-            overheat_desc: list[str] = []
-            energized_ids: list[int] = []
-            torque_map: dict[int, bool | None] = {}
-            status_flags_map: dict[int, list[str]] = {}
-            min_v_seen: float | None = None
-            max_t_seen: int = 0
             eff_rounds = max(1, int(rounds))
+            samples_by_id: dict[int, dict[str, Any]] = {}
 
-            _err_names = {1: "voltage", 2: "angle_sensor", 4: "overheat", 8: "overcurrent", 32: "overload"}
-
-            for mid, jname, zh_name in SO101_SERVO_SPEC:
+            for mid, _jname, _zh_name in SO101_SERVO_SPEC:
                 ok_cnt = 0
-                last_v: float | None = None
-                last_t: int | None = None
+                v_list: list[float] = []
+                t_list: list[int] = []
                 last_err: int = 0
                 chk = (~(mid + 0x04 + 0x02 + 0x38 + 0x08)) & 0xFF
                 pkt = bytes([0xFF, 0xFF, mid, 0x04, 0x02, 0x38, 0x08, chk])
@@ -364,8 +697,8 @@ def probe_so101_servo_bus(
                         if calc_chk == resp[13]:
                             ok_cnt += 1
                             last_err = int(resp[4])
-                            last_v = round(int(resp[11]) / 10.0, 1)
-                            last_t = int(resp[12])
+                            v_list.append(round(int(resp[11]) / 10.0, 1))
+                            t_list.append(int(resp[12]))
                 # Also read 1-byte Torque_Enable (addr 0x28 = 40) so pre-energized servos are visible!
                 te_val: int | None = None
                 if ok_cnt > 0:
@@ -381,29 +714,13 @@ def probe_so101_servo_bus(
                         and ((~sum(resp_te[2:6])) & 0xFF) == resp_te[6]
                     ):
                         te_val = int(resp_te[5])
-                torque_map[mid] = (bool(te_val != 0) if te_val is not None else None)
-                if te_val is not None and te_val != 0:
-                    energized_ids.append(mid)
-                flags = [nm for bit, nm in _err_names.items() if last_err & bit]
-                if last_err and not flags:
-                    flags = [f"0x{last_err:02x}"]
-                status_flags_map[mid] = flags
-                if ok_cnt == 0:
-                    missing_desc.append(f"ID {mid} ({jname}/{zh_name})")
-                else:
-                    online_ids.append(mid)
-                    if ok_cnt < eff_rounds:
-                        flaky_desc.append(f"ID {mid} ({jname} 丢包 {eff_rounds - ok_cnt}/{eff_rounds})")
-                    if last_v is not None:
-                        min_v_seen = last_v if min_v_seen is None else min(min_v_seen, last_v)
-                        if last_v < min_voltage_v:
-                            low_volt_desc.append(f"ID {mid} ({last_v:.1f}V)")
-                    if last_t is not None:
-                        max_t_seen = max(max_t_seen, last_t)
-                        if last_t >= max_temp_c:
-                            overheat_desc.append(f"ID {mid} ({last_t}°C)")
-                    if last_err != 0:
-                        hw_err_desc.append(f"ID {mid} ({jname}: {'/'.join(flags)}, err=0x{last_err:02x})")
+                samples_by_id[mid] = {
+                    "ok_cnt": ok_cnt,
+                    "voltages_v": v_list,
+                    "temps_c": t_list,
+                    "last_err": last_err,
+                    "torque_enable": te_val,
+                }
         finally:
             os.close(fd)
     except OSError as exc:
@@ -420,56 +737,13 @@ def probe_so101_servo_bus(
             with contextlib.suppress(Exception):
                 os.close(lfd)
 
-    if len(missing_desc) == 6:
-        return {
-            "ok": False,
-            "current_value": "0/6 舵机无响应（ID 1–6 全部超时）",
-            "fix_hint_zh": "USB 串口板在线但 6 个舵机全部无回包 —— 请检查机械臂外接 5V 电源开关是否打开、供电线是否插紧！",
-            "online_ids": [],
-        }
-    if missing_desc:
-        return {
-            "ok": False,
-            "current_value": f"{len(online_ids)}/6 舵机在线 · 离线：{'、'.join(missing_desc)}",
-            "fix_hint_zh": f"检测到 {'、'.join(missing_desc)} 无响应，请检查该关节排线或供电后再重新检测。",
-            "online_ids": online_ids,
-        }
-    if low_volt_desc:
-        return {
-            "ok": False,
-            "current_value": f"总线供电电压过低：{'、'.join(low_volt_desc)} (< {min_voltage_v:.1f}V)",
-            "fix_hint_zh": "机械臂 5V 外接电源未上电或压降过大，请检查供电后再进入真机模式。",
-            "online_ids": online_ids,
-        }
-    if hw_err_desc or overheat_desc:
-        issues = hw_err_desc + overheat_desc
-        return {
-            "ok": False,
-            "current_value": f"舵机保护告警：{'、'.join(issues)}",
-            "fix_hint_zh": "检测到舵机过温或硬件故障位告警，请先断电冷却并检查机械限位。",
-            "online_ids": online_ids,
-        }
-    if flaky_desc:
-        return {
-            "ok": False,
-            "current_value": f"总线存在通信丢包：{'、'.join(flaky_desc)}",
-            "fix_hint_zh": "1 Mbps 总线存在间歇丢包，请紧固关节排线后再测。",
-            "online_ids": online_ids,
-        }
-
-    v_str = f"{min_v_seen:.1f}V" if min_v_seen is not None else "--V"
-    te_note = f" · 已上电 ID {energized_ids}（Manual 连接将自动卸力）" if energized_ids else " · 全臂已卸力"
-    return {
-        "ok": True,
-        "current_value": f"6/6 舵机在线 (ID 1–6 · {v_str} · 最高 {max_t_seen}°C · 0 丢包{te_note})",
-        "fix_hint_zh": "",
-        "online_ids": online_ids,
-        "energized_ids": energized_ids,
-        "torque_map": torque_map,
-        "status_flags_map": status_flags_map,
-        "min_voltage_v": min_v_seen,
-        "max_temp_c": max_t_seen,
-    }
+    return evaluate_servo_bus_samples(
+        samples_by_id,
+        rounds=eff_rounds,
+        min_voltage_v=min_voltage_v,
+        gripper_hard_min_voltage_v=gripper_hard_min_voltage_v,
+        max_temp_c=max_temp_c,
+    )
 
 
 def probe_v4l2_camera_live(dev_real: str, role: str) -> dict[str, Any]:
@@ -509,6 +783,8 @@ def probe_v4l2_camera_live(dev_real: str, role: str) -> dict[str, Any]:
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640.0)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480.0)
+        cap.set(cv2.CAP_PROP_FPS, 30.0)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)
         ok = False
         frame = None
         for _ in range(2):
@@ -619,15 +895,21 @@ def run_real_hardware_preflight(
 
     # 1. Frozen RL controller & vision mapper
     ctrl_ok = cfg.controller_path.is_file()
-    mapper_ok = cfg.poly2_path.is_file() or cfg.mlp_path.is_file()
+    cnn_ok = cfg.vision_net_v3_path.is_file()
+    mapper_ok = cfg.poly2_path.is_file() or cfg.mlp_path.is_file() or cnn_ok
     weights_ok = bool(ctrl_ok and mapper_ok)
+    active_mapper_lbl = (
+        "cnn_v3"
+        if (cfg.mapper_type in ("cnn_v3", "auto") and cnn_ok)
+        else ("poly2" if cfg.poly2_path.is_file() else ("mlp" if cfg.mlp_path.is_file() else "cnn_v3"))
+    )
     items.append(
         {
             "key": "weights_ready",
             "label": "冻结 RL 控制器与视觉映射器",
             "required": True,
             "ok": weights_ok,
-            "current_value": f"{cfg.weights_dir.name} (controller + {'poly2' if cfg.poly2_path.is_file() else 'mlp'})"
+            "current_value": f"{cfg.weights_dir.name} (controller + {active_mapper_lbl})"
             if weights_ok
             else f"缺少权重文件 ({cfg.weights_dir})",
             "fix_hint_zh": "" if weights_ok else "请检查 rl_v2/weights/ 或运行 `so101-download-weights`（也可通过 --weights-dir 指定目录）。",
@@ -688,7 +970,13 @@ def run_real_hardware_preflight(
         f_servo = {"ok": False, "current_value": "前置串口未就绪，无法探测 6 舵机", "fix_hint_zh": "请先修复从臂串口路径。"}
         f_match = {"ok": False, "current_value": "前置串口未就绪", "fix_hint_zh": "请先修复从臂串口路径。"}
     elif deep_probe:
-        f_servo = probe_so101_servo_bus(f_real, rounds=3, min_voltage_v=cfg.volt_warn_v, max_temp_c=int(cfg.temp_stop_c))
+        f_servo = probe_so101_servo_bus(
+            f_real,
+            rounds=3,
+            min_voltage_v=cfg.volt_warn_v,
+            gripper_hard_min_voltage_v=cfg.gripper_min_voltage_v,
+            max_temp_c=int(cfg.temp_stop_c),
+        )
         if f_servo["ok"] and f_cal_ok and lerobot_ok and f_cal_dir is not None:
             f_match = probe_lerobot_calibration_match(
                 role="follower", port=cfg.follower_port, robot_id=cfg.follower_id, calibration_dir=f_cal_dir
@@ -722,35 +1010,35 @@ def run_real_hardware_preflight(
         }
     )
 
-    # 5. Cameras JSON & live V4L2 probes (wrist REQUIRED, top OPTIONAL)
+    # 5. Cameras JSON & live V4L2 probes (wrist REQUIRED, top & side OPTIONAL observation/logging)
     cam_path = cfg.cameras_json or auto_discover_cameras_json()
-    cam_specs: dict[str, Any] = {}
-    cam_err = ""
-    if cam_path is not None and cam_path.is_file():
-        try:
-            cam_specs = json.loads(cam_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            cam_err = f"cameras.json 解析失败：{exc}"
-    else:
-        cam_err = "未找到 cameras.json 配置文件"
+    cam_specs, cam_err = load_camera_specs(cam_path)
 
-    wrist_raw = str(cam_specs.get("wrist", {}).get("index_or_path", "")) if isinstance(cam_specs.get("wrist"), dict) else ""
-    top_raw = str(cam_specs.get("top", {}).get("index_or_path", "")) if isinstance(cam_specs.get("top"), dict) else ""
-    w_disp, w_real, w_ok = summarize_device_binding(wrist_raw)
-    t_disp, t_real, t_ok = summarize_device_binding(top_raw)
+    cam_meta: dict[str, tuple[str, str, str | None, bool]] = {}
+    for role in ("wrist", "top", "side"):
+        raw = str(cam_specs.get(role, {}).get("index_or_path", "")) if isinstance(cam_specs.get(role), dict) else ""
+        disp, real, ok = summarize_device_binding(raw)
+        cam_meta[role] = (raw, disp, real, ok)
 
     cam_probes: dict[str, dict[str, Any]] = {}
     if real_currently_active:
+        w_disp = cam_meta["wrist"][1]
+        t_disp, t_ok = cam_meta["top"][1], cam_meta["top"][3]
+        s_disp, s_ok = cam_meta["side"][1], cam_meta["side"][3]
         cam_probes["wrist"] = {"ok": True, "current_value": f"{w_disp} · 真机控制环采集流在线", "fix_hint_zh": ""}
         cam_probes["top"] = {"ok": bool(t_ok), "current_value": f"{t_disp} · 采集流在线" if t_ok else "未挂载顶摄（可选）", "fix_hint_zh": ""}
+        cam_probes["side"] = {"ok": bool(s_ok), "current_value": f"{s_disp} · 采集流在线" if s_ok else "未挂载侧摄（可选）", "fix_hint_zh": ""}
     else:
         to_probe: list[tuple[str, str]] = []
-        for role, raw, disp, real, ok in (("wrist", wrist_raw, w_disp, w_real, w_ok), ("top", top_raw, t_disp, t_real, t_ok)):
+        opt_labels = {"top": "顶摄", "side": "侧摄"}
+        for role in ("wrist", "top", "side"):
+            raw, disp, real, ok = cam_meta[role]
+            is_opt = role != "wrist"
             if not raw:
                 cam_probes[role] = {
-                    "ok": role == "top",
-                    "current_value": "未配置（顶摄为可选项）" if role == "top" else (cam_err or "cameras.json 缺少 wrist 项"),
-                    "fix_hint_zh": "" if role == "top" else "RL 稳球闭环必须配置 wrist 腕部摄像头路径。",
+                    "ok": is_opt,
+                    "current_value": f"未配置（{opt_labels[role]}为可选观测/录屏项）" if is_opt else (cam_err or "cameras.json 缺少 wrist 项"),
+                    "fix_hint_zh": "" if is_opt else "RL 稳球闭环必须配置 wrist 腕部摄像头路径。",
                 }
             elif not ok or not real:
                 cam_probes[role] = {
@@ -789,11 +1077,21 @@ def run_real_hardware_preflight(
     items.append(
         {
             "key": "top_camera",
-            "label": "俯视摄像头 (Top · 可选监控)",
+            "label": "俯视摄像头 (Top · 桌面观测与录屏)",
             "required": False,
             "ok": bool(cam_probes["top"]["ok"]),
             "current_value": cam_probes["top"]["current_value"],
             "fix_hint_zh": cam_probes["top"]["fix_hint_zh"],
+        }
+    )
+    items.append(
+        {
+            "key": "side_camera",
+            "label": "桌面侧视摄像头 (Side · 桌面观测与录屏)",
+            "required": False,
+            "ok": bool(cam_probes["side"]["ok"]),
+            "current_value": cam_probes["side"]["current_value"],
+            "fix_hint_zh": cam_probes["side"]["fix_hint_zh"],
         }
     )
 
@@ -850,30 +1148,65 @@ def run_real_hardware_preflight(
     items.append(
         {
             "key": "leader_arm",
-            "label": "主臂遥操链路 (Leader · 遥操必需)",
-            "required": False,
+            "label": "主臂遥操链路 (Leader · Prepare 必需)",
+            "required": True,
             "ok": bool(leader_res["ok"]),
             "current_value": leader_res["current_value"],
             "fix_hint_zh": leader_res["fix_hint_zh"],
         }
     )
 
+    # 7. Stage 0 USB Root-Hub Isolation Advisory Check (non-blocking warning when wrist shares hub with top/side/ttyACM*)
+    usb_topology = detect_wrist_usb_hub_sharing(
+        cam_meta["wrist"][0] or cam_meta["wrist"][2],
+        {
+            "top": cam_meta["top"][0] or cam_meta["top"][2],
+            "side": cam_meta["side"][0] or cam_meta["side"][2],
+            "follower": cfg.follower_port or f_real,
+            "leader": l_port or l_real,
+        },
+    )
+    items.append(
+        {
+            "key": "usb_hub_isolation",
+            "label": "腕摄 USB 独立总线检查 (建议独占根端口)",
+            "required": False,
+            "advisory": True,
+            "ok": not bool(usb_topology["shared"]),
+            "current_value": usb_topology["current_value"],
+            "fix_hint_zh": usb_topology["fix_hint_zh"],
+        }
+    )
+
     required_items = [it for it in items if it["required"]]
     passed_required = sum(1 for it in required_items if it["ok"])
     all_required_pass = passed_required == len(required_items)
+    # Zero-torque read-only Dry-Run is allowed as long as weights, runtime, follower serial port
+    # (readable & not exclusively locked), calibration JSON, and wrist camera are alive — even if
+    # Leader arm, 5V rail voltage, or EEPROM currently has a warning — so operators can diagnose live telemetry!
+    can_enter_dry_run = bool(
+        weights_ok
+        and lerobot_ok
+        and f_cal_ok
+        and f_port_ok
+        and (not bool(f_servo.get("port_locked", False)))
+        and bool(cam_probes["wrist"]["ok"])
+    )
 
     return {
         "target": "real",
         "verdict": "PASS" if all_required_pass else "SHALL_NOT_PASS",
         "can_enter_real": all_required_pass,
         "can_connect": all_required_pass,
+        "can_enter_dry_run": can_enter_dry_run,
         "leader_ready": bool(leader_res["ok"]),
         "summary": (
-            f"全部 {len(required_items)} 项真机必检通过（主臂{'就绪' if leader_res['ok'] else '未就绪，仅限 HOLD/笛卡尔/RL'}），可安全连接并立即原地定住 (HOLD)。"
+            f"全部 {len(required_items)} 项真机必检通过（含从臂与主臂遥操链路），可安全连接并进入 Prepare 环节。"
             if all_required_pass
             else f"真机检测未通过（{passed_required}/{len(required_items)} 项必检通过），请先修复红色标示项后再重试。"
         ),
         "items": items,
+        "usb_topology": usb_topology,
         "resolved_config": {
             "follower_port": cfg.follower_port,
             "leader_port": cfg.leader_port,
@@ -894,15 +1227,21 @@ def run_sim_preflight(cfg: HarnessConfig, *, deep_probe: bool = False) -> dict[s
 
     # 1. Frozen RL controller & vision mapper
     ctrl_ok = cfg.controller_path.is_file()
-    mapper_ok = cfg.poly2_path.is_file() or cfg.mlp_path.is_file()
+    cnn_ok = cfg.vision_net_v3_path.is_file()
+    mapper_ok = cfg.poly2_path.is_file() or cfg.mlp_path.is_file() or cnn_ok
     weights_ok = bool(ctrl_ok and mapper_ok)
+    active_mapper_lbl = (
+        "cnn_v3"
+        if (cfg.mapper_type in ("cnn_v3", "auto") and cnn_ok)
+        else ("poly2" if cfg.poly2_path.is_file() else ("mlp" if cfg.mlp_path.is_file() else "cnn_v3"))
+    )
     items.append(
         {
             "key": "weights_ready",
             "label": "冻结 RL 控制器与视觉映射器",
             "required": True,
             "ok": weights_ok,
-            "current_value": f"{cfg.weights_dir.name} (controller + {'poly2' if cfg.poly2_path.is_file() else 'mlp'})"
+            "current_value": f"{cfg.weights_dir.name} (controller + {active_mapper_lbl})"
             if weights_ok
             else f"缺少权重文件 ({cfg.weights_dir})",
             "fix_hint_zh": "" if weights_ok else "请检查 rl_v2/weights/ 或运行 `so101-download-weights`（也可通过 --weights-dir 指定目录）。",

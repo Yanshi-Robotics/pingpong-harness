@@ -249,26 +249,31 @@ def bus_sync_write_safe(
 
 @dataclass
 class GripperGuardConfig:
-    trigger_gap_pct: float = 2.0
-    max_stall_vel_pct_s: float = 1.5
-    engage_hold_s: float = 0.15
+    trigger_gap_pct: float = 3.0
+    max_stall_vel_pct_s: float = 2.0
+    engage_hold_s: float = 0.25
+    # Even with high STS3215 Present_Load (which is PWM drive output, NOT contact force!),
+    # require genuine zero-velocity physical blockage sustained for >= load_engage_hold_s so
+    # fast free-air closing NEVER false-locks the jaw open in mid-air!
+    load_engage_hold_s: float = 0.15
     bite_margin_pct: float = 1.5
-    release_gap_pct: float = 4.0
-    release_hold_s: float = 0.10
+    release_gap_pct: float = 2.5
+    release_hold_s: float = 0.06
     handle_min_open_pct: float = 7.0
-    # Aligned with HarnessConfig.real_grip_hold_max_pct (45.0%) so wider paddle handle grips
-    # seated at 25%..38% are still protected from sustained overload stall.
-    handle_max_open_pct: float = 45.0
-    load_lock_threshold_pct: float = 15.0
+    # Aligned with HarnessConfig.real_grip_hold_max_pct (55.0%) so wider paddle handle grips
+    # are protected from sustained overload stall without false-locking in air.
+    handle_max_open_pct: float = 55.0
+    load_lock_threshold_pct: float = 20.0
 
 
 class AdaptiveGripperGuard:
-    """Position-lag + zero-velocity bite-and-hold guard with release hysteresis."""
+    """Position-lag + zero-velocity bite-and-hold guard with responsive teleop release."""
 
     def __init__(self, cfg: GripperGuardConfig | None = None) -> None:
         self.cfg = cfg or GripperGuardConfig()
         self.locked: bool = False
         self.bite_state_pct: float | None = None
+        self.last_vel_pct_s: float = 0.0
         self._stall_accum_s: float = 0.0
         self._release_accum_s: float = 0.0
         self._prev_state_pct: float | None = None
@@ -276,6 +281,7 @@ class AdaptiveGripperGuard:
     def reset(self) -> None:
         self.locked = False
         self.bite_state_pct = None
+        self.last_vel_pct_s = 0.0
         self._stall_accum_s = 0.0
         self._release_accum_s = 0.0
         self._prev_state_pct = None
@@ -286,38 +292,44 @@ class AdaptiveGripperGuard:
         state_pct: float,
         dt_s: float,
         present_load_pct: float | None = None,
+        *,
+        teleop_mode: bool = False,
     ) -> float:
         """Return safe gripper command (in LeRobot 0..100% range)."""
         c = self.cfg
-        dt = max(float(dt_s), 1e-4)
-        vel_pct_s = 0.0 if self._prev_state_pct is None else (state_pct - self._prev_state_pct) / dt
-        self._prev_state_pct = float(state_pct)
+        # Cap dt so a single staggered torque-on or OS jitter tick can never trip engage_hold_s in 1 frame
+        dt = min(max(float(dt_s), 1e-4), 0.08)
+        state_f = float(state_pct)
+        cmd_f = float(cmd_pct)
 
-        in_handle_band = c.handle_min_open_pct <= state_pct <= c.handle_max_open_pct
+        # First sample after init/reset establishes velocity baseline; never infer stall before observing motion
+        if self._prev_state_pct is None:
+            self._prev_state_pct = state_f
+            self.last_vel_pct_s = 0.0
+            return cmd_f
+
+        vel_pct_s = (state_f - self._prev_state_pct) / dt
+        self.last_vel_pct_s = vel_pct_s
+        self._prev_state_pct = state_f
+
+        in_handle_band = c.handle_min_open_pct <= state_f <= c.handle_max_open_pct
+        is_stopped = abs(vel_pct_s) <= c.max_stall_vel_pct_s
+        closing_gap = (state_f - cmd_f) >= c.trigger_gap_pct
 
         if not self.locked:
-            # Optional secondary load trigger if live Present_Load is provided (correctly sign-decoded!)
-            load_triggered = (
-                present_load_pct is not None
-                and abs(present_load_pct) >= c.load_lock_threshold_pct
-                and cmd_pct < state_pct
-                and in_handle_band
-            )
-            stalling = (
-                in_handle_band
-                and (cmd_pct < state_pct - c.trigger_gap_pct)
-                and (abs(vel_pct_s) <= c.max_stall_vel_pct_s)
-            )
-            if load_triggered:
-                self.locked = True
-                self.bite_state_pct = float(state_pct)
-                self._stall_accum_s = 0.0
-                self._release_accum_s = 0.0
-            elif stalling:
+            # Physical stall requires BOTH a closing gap AND the jaw actually stopped moving!
+            # STS3215 Present_Load is PWM duty (easily 20-30% during normal free-air closing), so high load
+            # ONLY accelerates lock confirmation when the jaw is genuinely blocked (is_stopped=True).
+            if in_handle_band and closing_gap and is_stopped:
                 self._stall_accum_s += dt
-                if self._stall_accum_s >= c.engage_hold_s:
+                high_load = (
+                    present_load_pct is not None
+                    and abs(float(present_load_pct)) >= c.load_lock_threshold_pct
+                )
+                req_hold_s = c.load_engage_hold_s if high_load else c.engage_hold_s
+                if self._stall_accum_s >= req_hold_s:
                     self.locked = True
-                    self.bite_state_pct = float(state_pct)
+                    self.bite_state_pct = state_f
                     self._stall_accum_s = 0.0
                     self._release_accum_s = 0.0
             else:
@@ -325,21 +337,34 @@ class AdaptiveGripperGuard:
 
         if self.locked:
             assert self.bite_state_pct is not None
-            # Hysteresis release: require explicit open command well above current jaw state
-            if cmd_pct > state_pct + c.release_gap_pct:
+            # If the jaw actually closed well past the recorded bite point (e.g. paddle slipped out), unlock
+            if state_f < self.bite_state_pct - 4.0:
+                self.locked = False
+                self.bite_state_pct = None
+                self._release_accum_s = 0.0
+                return cmd_f
+            # In TELEOP, unlock IMMEDIATELY on tick 1 as soon as operator opens Leader past the jaw
+            # so Leader/Follower opening NEVER lags or desyncs! In HOLD/RL, keep brief hysteresis.
+            open_ref = min(state_f, self.bite_state_pct) if teleop_mode else state_f
+            if cmd_f > open_ref + c.release_gap_pct:
+                if teleop_mode:
+                    self.locked = False
+                    self.bite_state_pct = None
+                    self._release_accum_s = 0.0
+                    return cmd_f
                 self._release_accum_s += dt
                 if self._release_accum_s >= c.release_hold_s:
                     self.locked = False
                     self.bite_state_pct = None
                     self._release_accum_s = 0.0
-                    return float(cmd_pct)
+                    return cmd_f
             else:
                 self._release_accum_s = 0.0
             # Keep firm safe bite without driving deep into overload stall
             safe_floor = max(0.0, self.bite_state_pct - c.bite_margin_pct)
-            return float(max(cmd_pct, safe_floor))
+            return float(max(cmd_f, safe_floor))
 
-        return float(cmd_pct)
+        return cmd_f
 
 
 @dataclass
@@ -411,6 +436,8 @@ class ArmSafetyGuard:
         gripper_load_pct: float | None = None,
         temps_c: Mapping[str, float] | None = None,
         voltages_v: Mapping[str, float] | None = None,
+        *,
+        teleop_mode: bool = False,
     ) -> tuple[dict[str, float], SafetyStatus]:
         """Filter full 6-DOF command dict (`joint` or `joint.pos` keys supported)."""
         use_suffix = any(k.endswith(".pos") for k in cmd)
@@ -455,6 +482,7 @@ class ArmSafetyGuard:
             state_pct=float(state[key("gripper")]),
             dt_s=dt_s,
             present_load_pct=gripper_load_pct,
+            teleop_mode=teleop_mode,
         )
         out[key("gripper")] = g_safe
 
@@ -737,19 +765,105 @@ def _sync_eeprom_read_before_write(
     return written
 
 
-def _sync_sram_acceleration(bus: Any, motors: Sequence[str], *, num_retry: int = 3) -> None:
-    """Keep STS3215 SRAM acceleration registers responsive (matching LeRobot `configure_motors`)."""
+WRIST_JOINTS = ("wrist_flex", "wrist_roll")
+
+
+def _clamp_sts3215_acc(acc: int) -> int:
+    """Clamp STS3215 Acceleration register to [1, 254] (0 means UNLIMITED acceleration on STS3215!)."""
+    return int(max(1, min(254, int(acc))))
+
+
+def _sync_sram_acceleration(
+    bus: Any,
+    motors: Sequence[str],
+    *,
+    num_retry: int = 3,
+    acc_by_motor: Mapping[str, int] | None = None,
+    default_acc: int = 254,
+) -> dict[str, int]:
+    """Keep STS3215 SRAM acceleration registers matched to target profile (read-before-write)."""
+    written: dict[str, int] = {}
     if not hasattr(bus, "read"):
-        return
+        return written
     use_max_acc = getattr(bus, "protocol_version", 0) == 0
     for motor in motors:
+        target_acc = _clamp_sts3215_acc(
+            acc_by_motor[motor] if (acc_by_motor is not None and motor in acc_by_motor) else default_acc
+        )
         if use_max_acc:
             cur_ma = _read_optional_int(bus, "Maximum_Acceleration", motor, num_retry=num_retry)
-            if cur_ma is not None and cur_ma != 254:
-                bus_write_with_retry(bus, "Maximum_Acceleration", motor, 254, normalize=False, num_retry=num_retry)
+            if cur_ma is not None and cur_ma != target_acc:
+                bus_write_with_retry(bus, "Maximum_Acceleration", motor, target_acc, normalize=False, num_retry=num_retry)
+                written[motor] = target_acc
         cur_acc = _read_optional_int(bus, "Acceleration", motor, num_retry=num_retry)
-        if cur_acc is not None and cur_acc != 254:
-            bus_write_with_retry(bus, "Acceleration", motor, 254, normalize=False, num_retry=num_retry)
+        if cur_acc is not None and cur_acc != target_acc:
+            bus_write_with_retry(bus, "Acceleration", motor, target_acc, normalize=False, num_retry=num_retry)
+            written[motor] = target_acc
+    return written
+
+
+def read_follower_register_summary(
+    bus: Any,
+    motors: Sequence[str] = ALL_JOINTS,
+    *,
+    num_retry: int = 2,
+) -> dict[str, Any]:
+    """Read actual STS3215 PID (`P/I/D_Coefficient`) & SRAM `Acceleration` / `Torque_Limit` across IDs 1..6.
+
+    Verifies unified `P=32, D=32` across all 5 arm joints (`shoulder_pan..wrist_roll`) so session
+    logs and `/api/state` always report hardware-truth servo gains rather than assumed config values.
+    """
+    per_motor: dict[str, dict[str, Any]] = {}
+    for idx, motor in enumerate(motors):
+        mid = SO101_JOINT_TO_ID.get(motor, idx + 1)
+        kp_v = _read_optional_int(bus, "P_Coefficient", motor, num_retry=num_retry)
+        kd_v = _read_optional_int(bus, "D_Coefficient", motor, num_retry=num_retry)
+        ki_v = _read_optional_int(bus, "I_Coefficient", motor, num_retry=num_retry)
+        acc_v = _read_optional_int(bus, "Acceleration", motor, num_retry=num_retry)
+        te_v = _read_optional_int(bus, "Torque_Enable", motor, num_retry=num_retry)
+        entry: dict[str, Any] = {
+            "id": int(mid),
+            "kp": kp_v,
+            "kd": kd_v,
+            "ki": ki_v,
+            "acc": acc_v,
+            "torque_on": (bool(te_v != 0) if te_v is not None else None),
+        }
+        if motor == "gripper":
+            entry["torque_limit"] = _read_optional_int(bus, "Torque_Limit", motor, num_retry=num_retry)
+        per_motor[motor] = entry
+
+    arm_present = [m for m in ARM_JOINTS if m in per_motor]
+    arm_kp_list = [per_motor[m]["kp"] for m in arm_present]
+    arm_kd_list = [per_motor[m]["kd"] for m in arm_present]
+    arm_acc_list = [per_motor[m]["acc"] for m in arm_present]
+    unified_p32_d32 = bool(
+        arm_present
+        and all(per_motor[m]["kp"] == 32 and per_motor[m]["kd"] == 32 for m in arm_present)
+    )
+    return {
+        "per_motor": per_motor,
+        "arm_kp": arm_kp_list,
+        "arm_kd": arm_kd_list,
+        "arm_acc": arm_acc_list,
+        "gripper_kp": per_motor.get("gripper", {}).get("kp"),
+        "gripper_torque_limit": per_motor.get("gripper", {}).get("torque_limit"),
+        "unified_p32_d32": unified_p32_d32,
+    }
+
+
+def apply_sram_acceleration_profile(
+    bus: Any,
+    *,
+    arm_acc: int = 80,
+    wrist_acc: int | None = None,
+    num_retry: int = 2,
+) -> dict[str, int]:
+    """Safely update arm SRAM Acceleration registers on the fly (zero EEPROM writes, safe while torque is ON)."""
+    w_acc = _clamp_sts3215_acc(arm_acc if wrist_acc is None else wrist_acc)
+    a_acc = _clamp_sts3215_acc(arm_acc)
+    acc_map = {m: (w_acc if m in WRIST_JOINTS else a_acc) for m in ARM_JOINTS}
+    return _sync_sram_acceleration(bus, ARM_JOINTS, num_retry=num_retry, acc_by_motor=acc_map, default_acc=a_acc)
 
 
 def configure_safe_follower_registers(
@@ -763,12 +877,16 @@ def configure_safe_follower_registers(
     gripper_protection_current: int = 220,
     gripper_overload_torque: int = 25,
     *,
+    wrist_kp: int | None = None,
+    wrist_kd: int | None = None,
+    arm_acc: int = 254,
+    wrist_acc: int | None = None,
     enable_torque_on_exit: bool = False,
     num_retry: int = 3,
     eeprom_settle_s: float = 0.015,
     allow_disable_for_eeprom: bool = True,
 ) -> dict[str, dict[str, int]]:
-    """Read-before-write Follower register setup: F1-F5 P=32/D=32, F6 derated anti-stall.
+    """Read-before-write Follower register setup: F1-F5 PID/Acc (with optional softer wrist profile), F6 anti-stall.
 
     Leaves torque DISABLED by default (`enable_torque_on_exit=False`) so the caller MUST
     explicitly latch `Goal_Position = Present_Position` BEFORE enabling torque via
@@ -777,18 +895,31 @@ def configure_safe_follower_registers(
     applied: dict[str, dict[str, int]] = {}
     desired_eeprom: dict[str, dict[str, int]] = {}
     check_comm = hasattr(bus, "read")
+    eff_w_kp = int(arm_kp if wrist_kp is None else wrist_kp)
+    eff_w_kd = int(arm_kd if wrist_kd is None else wrist_kd)
+    eff_a_acc = _clamp_sts3215_acc(arm_acc)
+    eff_w_acc = _clamp_sts3215_acc(arm_acc if wrist_acc is None else wrist_acc)
 
     for motor in ARM_JOINTS:
+        is_wrist = motor in WRIST_JOINTS
+        kp_val = eff_w_kp if is_wrist else int(arm_kp)
+        kd_val = eff_w_kd if is_wrist else int(arm_kd)
+        acc_val = eff_w_acc if is_wrist else eff_a_acc
         regs = {
-            "P_Coefficient": int(arm_kp),
+            "P_Coefficient": kp_val,
             "I_Coefficient": 0,
-            "D_Coefficient": int(arm_kd),
+            "D_Coefficient": kd_val,
         }
         if check_comm:
             regs["Return_Delay_Time"] = 0
             regs["Operating_Mode"] = 0
         desired_eeprom[motor] = regs
-        applied[motor] = {"P_Coefficient": int(arm_kp), "I_Coefficient": 0, "D_Coefficient": int(arm_kd)}
+        applied[motor] = {
+            "P_Coefficient": kp_val,
+            "I_Coefficient": 0,
+            "D_Coefficient": kd_val,
+            "Acceleration": acc_val,
+        }
 
     g_regs = {
         "P_Coefficient": int(gripper_kp),
@@ -819,7 +950,9 @@ def configure_safe_follower_registers(
         eeprom_settle_s=eeprom_settle_s,
         allow_disable_for_eeprom=allow_disable_for_eeprom,
     )
-    _sync_sram_acceleration(bus, ALL_JOINTS, num_retry=num_retry)
+    acc_by_motor = {m: (eff_w_acc if m in WRIST_JOINTS else eff_a_acc) for m in ARM_JOINTS}
+    acc_by_motor["gripper"] = 254
+    _sync_sram_acceleration(bus, ALL_JOINTS, num_retry=num_retry, acc_by_motor=acc_by_motor, default_acc=254)
 
     # SRAM Torque_Limit (addr 48) resets to Max_Torque_Limit on every power cycle; always enforce.
     cur_tl = _read_optional_int(bus, "Torque_Limit", "gripper", num_retry=num_retry)

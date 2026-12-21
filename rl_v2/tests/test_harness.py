@@ -1606,7 +1606,7 @@ def test_real_backend_p0_startup_ordering_retry_rollback_bite_and_version() -> N
         pytest.skip("Frozen controller_v2.pt not present")
 
     # 1. Unified version consistency across package, pyproject, CITATION, and CLI --version
-    assert rl_v2.__version__ == "0.7.0"
+    assert rl_v2.__version__ == "0.8.0"
     repo_root = Path(__file__).resolve().parents[2]
     assert f'version = "{rl_v2.__version__}"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert f'version = "{rl_v2.__version__}"' in (repo_root / "real2sim" / "pyproject.toml").read_text(encoding="utf-8")
@@ -1872,3 +1872,716 @@ def test_real_backend_p0_startup_ordering_retry_rollback_bite_and_version() -> N
     spec.loader.exec_module(mod)
     py_found = mod.discover_python_executable(repo_root, env={}, verify_imports=True)
     assert mod._has_core_deps(py_found) is True
+
+
+def test_multicam_recorder_three_streams_equal_frames_and_parallel_h264(tmp_path):
+    """Verify AsyncRunRecorder writes exact equal frame counts for wrist/top/side MP4s via zero-copy path & parallel H.264."""
+    from rl_v2.harness.recorder import AsyncRunRecorder
+    from rl_v2.harness.state_machine import RunSummary
+
+    rec = AsyncRunRecorder(tmp_path / "sess_3cam", fps=30.0)
+    try:
+        n_frames = 20
+        for rid in (1, 2):
+            rec.start_run(rid, meta={"cameras_attached": ["side", "top", "wrist"], "policy_key": "test"})
+            for k in range(n_frames):
+                fw = np.full((480, 640, 3), (30, 40 + k * 4, 210), dtype=np.uint8)
+                ft = np.full((480, 640, 3), (40 + k * 4, 180, 50), dtype=np.uint8)
+                fs = np.full((480, 640, 3), (200, 60 + k * 4, 40), dtype=np.uint8)
+                rec.push_tick(
+                    {
+                        "t_s": k / 30.0,
+                        "q_deg": np.zeros(5),
+                        "qd_deg_s": np.zeros(5),
+                        "q_target_deg": np.zeros(5),
+                        "action_rl": np.zeros(5),
+                        "ball_obs": np.zeros(4),
+                        "dist_mm": 5.0,
+                        "wrist_age_ms": 8.0,
+                        "top_age_ms": 12.0,
+                        "side_age_ms": 14.0,
+                        "voltage_v": np.full(6, 5.1),
+                        "current_ma": np.full(6, 200.0),
+                        "load_pct": np.full(6, 20.0),
+                        "temp_c": np.full(6, 30.0),
+                    },
+                    wrist_bgr=fw,
+                    top_bgr=ft,
+                    side_bgr=fs,
+                    copy_frames=False,
+                )
+            rec.end_run(
+                RunSummary(
+                    run_id=rid,
+                    started_at_wall=time.time() - 1.0,
+                    ended_at_wall=time.time(),
+                    mode="real",
+                    mapper_type="cnn_v3",
+                    armed_wait_s=0.5,
+                    balance_s=n_frames / 30.0,
+                    passed_10s=False,
+                    outcome="DROP",
+                    reason="test",
+                    final_dist_mm=5.0,
+                    min_voltage_v=5.1,
+                    peak_current_ma=200.0,
+                    peak_elbow_load_pct=20.0,
+                    max_temp_c=30.0,
+                    frames=n_frames,
+                )
+            )
+    finally:
+        rec.close()
+
+    runs = rec.list_runs()
+    assert len(runs) == 2
+    for rid in (1, 2):
+        row = next(r for r in runs if r["run_id"] == rid)
+        assert row["has_wrist_mp4"] is True
+        assert row["has_top_mp4"] is True
+        assert row["has_side_mp4"] is True
+        assert row["wrist_frames_written"] == n_frames
+        assert row["top_frames_written"] == n_frames
+        assert row["side_frames_written"] == n_frames
+        telem = rec.load_run_telemetry(rid)
+        assert telem is not None
+        assert telem["has_wrist_mp4"] is True and telem["has_top_mp4"] is True and telem["has_side_mp4"] is True
+        with np.load(tmp_path / "sess_3cam" / f"run_{rid:03d}.npz") as npz:
+            assert len(npz["t_s"]) == n_frames
+            assert len(npz["top_age_ms"]) == n_frames
+            assert len(npz["side_age_ms"]) == n_frames
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            assert row["video_codec"] == "h264"
+            for stream in ("wrist", "top", "side"):
+                p_mp4 = rec.get_run_video_path(rid, stream)
+                assert p_mp4 is not None and p_mp4.is_file()
+                out = subprocess.check_output(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "stream=codec_name,nb_frames",
+                        "-of",
+                        "default=noprint_wrappers=1:nokey=1",
+                        str(p_mp4),
+                    ],
+                    text=True,
+                ).strip().splitlines()
+                assert out[0] == "h264" and int(out[1]) == n_frames
+
+
+def test_multicam_preflight_load_camera_specs_aliases_and_optional_side_probe(tmp_path):
+    """Verify load_camera_specs handles flat 3-cam, nested alice-sorting-factory format + main->side alias, and optional preflight."""
+    from rl_v2.harness.preflight import load_camera_specs
+
+    # 1. Nested alice-sorting-factory schema with `main` alias and `browser` user entry
+    nested_p = tmp_path / "cameras_nested.json"
+    nested_p.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0.0",
+                "cameras": {
+                    "wrist": {"index_or_path": "/dev/video4", "rotation": 180},
+                    "top": {"index_or_path": "/dev/video6", "rotation": 0},
+                    "main": {"index_or_path": "/dev/video0", "rotation": 0},
+                    "user": {"index_or_path": "browser"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    specs, err = load_camera_specs(nested_p)
+    assert err == ""
+    assert set(specs.keys()) == {"wrist", "top", "side"}
+    assert specs["side"]["index_or_path"] == "/dev/video0"
+
+    # 2. Preflight reports `side_camera` as optional (non-blocking when missing, ok=True when valid synthetic node)
+    wdir = resolve_default_weights_dir()
+    fake_f = tmp_path / "tty_f"
+    fake_l = tmp_path / "tty_l"
+    fake_w = tmp_path / "cam_w"
+    fake_t = tmp_path / "cam_t"
+    fake_s = tmp_path / "cam_s"
+    for p in (fake_f, fake_l, fake_w, fake_t, fake_s):
+        p.write_text("", encoding="utf-8")
+    cal_payload = json.dumps(
+        {j: {"id": i + 1, "homing_offset": 0} for i, j in enumerate(["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"])}
+    )
+    cal_f = tmp_path / "cal_f"
+    cal_l = tmp_path / "cal_l"
+    cal_f.mkdir()
+    cal_l.mkdir()
+    (cal_f / "so101-follower.json").write_text(cal_payload, encoding="utf-8")
+    (cal_l / "so101-leader.json").write_text(cal_payload, encoding="utf-8")
+
+    cams_3 = tmp_path / "cams3.json"
+    cams_3.write_text(
+        json.dumps(
+            {
+                "wrist": {"index_or_path": str(fake_w)},
+                "top": {"index_or_path": str(fake_t)},
+                "side": {"index_or_path": str(fake_s)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg3 = HarnessConfig(
+        mode="real",
+        weights_dir=wdir,
+        follower_port=str(fake_f),
+        leader_port=str(fake_l),
+        follower_calibration_dir=cal_f,
+        leader_calibration_dir=cal_l,
+        cameras_json=cams_3,
+    )
+    pf3 = run_real_hardware_preflight(cfg3, deep_probe=True)
+    by_key = {it["key"]: it for it in pf3["items"]}
+    assert "side_camera" in by_key
+    assert by_key["side_camera"]["required"] is False
+    assert by_key["side_camera"]["ok"] is True
+
+
+def test_multicam_real_backend_and_http_side_stream_and_206_range(tmp_path):
+    """Verify RealHarnessBackend decoupled 3-cam capture, /stream/side, /snap/side, and HTTP 206 /api/runs/1/video/side."""
+    from rl_v2.harness.retract import CALIBRATED_READY_Q_DEG
+    from rl_v2.vision_net_v3 import VisionV3Prediction
+
+    wdir = resolve_default_weights_dir()
+    if not (wdir / "controller_v2.pt").exists():
+        pytest.skip("Frozen controller_v2.pt not present")
+
+    class _MockBus:
+        is_calibrated = True
+
+        def __init__(self) -> None:
+            self._pos = {j: float(CALIBRATED_READY_Q_DEG[i]) for i, j in enumerate(ARM_JOINTS)}
+            self._pos["gripper"] = 14.0
+            self._torque = {m: 0 for m in (*ARM_JOINTS, "gripper")}
+
+        def connect(self) -> None:
+            return
+
+        def disconnect(self, disable_torque: bool = False) -> None:
+            return
+
+        def read(self, reg: str, motor: str, *, normalize: bool = True, num_retry: int = 0) -> int:
+            if reg == "Torque_Enable":
+                return self._torque.get(motor, 0)
+            if reg == "Status":
+                return 0
+            if reg == "Lock":
+                return 1
+            return 32
+
+        def write(self, reg: str, motor: str, val: float | int, *, normalize: bool = True, num_retry: int = 0) -> None:
+            if reg == "Torque_Enable":
+                self._torque[motor] = int(val)
+
+        def sync_write(self, reg: str, mapping: dict) -> None:
+            if reg == "Goal_Position":
+                for k, v in mapping.items():
+                    self._pos[k] = float(v)
+
+        def sync_read(self, reg: str, normalize: bool = True) -> dict:
+            if reg == "Present_Position":
+                return dict(self._pos)
+            if reg == "Present_Load":
+                return {m: 80 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Current":
+                return {m: 25 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Voltage":
+                return {m: 51 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Temperature":
+                return {m: 31 for m in (*ARM_JOINTS, "gripper")}
+            return {}
+
+    class _ZeroCopyMockCam:
+        def __init__(self, bgr_color: tuple[int, int, int]) -> None:
+            self._img = np.full((480, 640, 3), bgr_color, dtype=np.uint8)
+            self.ref_reads = 0
+
+        def read_latest_ref(self, stale_timeout_s: float = 0.80):
+            self.ref_reads += 1
+            return self._img, time.perf_counter(), 0.005, True
+
+        def read_latest_status(self, stale_timeout_s: float = 0.55):
+            return self._img.copy(), time.perf_counter(), 0.005, True
+
+        def close(self) -> None:
+            return
+
+    class _StubVision:
+        def __init__(self) -> None:
+            self.ball_present = True
+
+        def reset(self) -> None:
+            return
+
+        def predict(self, _bgr, is_bgr: bool = True):
+            return VisionV3Prediction(
+                blade_found=True,
+                ball_found=self.ball_present,
+                uv_norm=np.array([0.02, -0.02], dtype=np.float64),
+                p_ball=0.98 if self.ball_present else 0.01,
+                p_blade=0.99,
+                blade_center_norm=(0.5, 0.5),
+            )
+
+    cam_w = _ZeroCopyMockCam((35, 35, 220))
+    cam_t = _ZeroCopyMockCam((40, 180, 40))
+    cam_s = _ZeroCopyMockCam((210, 80, 40))
+    stub_vis = _StubVision()
+    sess = tmp_path / "real_3cam_http"
+    cfg = HarnessConfig(
+        mode="real",
+        dry_run=False,
+        prepare_method="manual",
+        mapper_type="poly2",
+        weights_dir=wdir,
+        session_dir=sess,
+        leader_port="",
+        sag_cal_s=0.05,
+        arm_consec_frames=2,
+        lost_drop_frames=3,
+        catch_window_s=0.0,
+        rl_min_blade_consec_frames=2,
+    )
+    backend = RealHarnessBackend(
+        cfg,
+        follower_factory=lambda _c: type("_F", (), {"bus": _MockBus()})(),
+        leader_factory=lambda _c: (None, "no leader"),
+        cams_factory=lambda _c: {"wrist": cam_w, "top": cam_t, "side": cam_s},
+        enable_twin=False,
+    )
+    backend.cnn_v3_runner = stub_vis
+    backend.cfg.mapper_type = "cnn_v3"
+    backend.start()
+    srv = HarnessHTTPServer(("127.0.0.1", 0), backend)
+    port = srv.server_address[1]
+    t_http = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t_http.start()
+    try:
+        assert backend.ready_evt.wait(timeout=5.0)
+        assert backend.startup_error is None
+
+        # Wait for all 3 cameras & blade visibility
+        deadline = time.time() + 3.0
+        st = {}
+        while time.time() < deadline:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=3.0) as r:
+                st = json.loads(r.read().decode("utf-8"))
+            if st.get("side_cam_available") and st.get("top_cam_available") and st.get("blade_visible"):
+                break
+            time.sleep(0.05)
+        assert st["top_cam_available"] is True
+        assert st["side_cam_available"] is True
+        assert st["hw_health"]["side_cam_ok"] is True
+        assert st["active_balance_policy"] == "smooth_2dof_kf"
+        assert st["balance_controller_mode"] == "smooth_2dof_kf"
+        assert st["balance_policies"][0]["key"] == "smooth_2dof_kf"
+
+        # Verify /snap/side returns valid JPEG and /stream/side delivers MJPEG boundary
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/snap/side", timeout=3.0) as r_snap:
+            s_jpg = r_snap.read()
+            assert len(s_jpg) > 1000
+            dec = cv2.imdecode(np.frombuffer(s_jpg, np.uint8), cv2.IMREAD_COLOR)
+            assert dec is not None and dec.shape[:2] == (480, 640)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/stream/side", timeout=3.0) as r_mjpg:
+            chunk = r_mjpg.read(512)
+            assert b"--frame" in chunk and b"image/jpeg" in chunk
+
+        # Trigger RL_ACTIVE -> record 3-cam run -> drop ball -> verify all 3 MP4s & HTTP 206 /video/side
+        assert backend.enqueue_command("hold", {})["ok"] is True
+        assert backend.enqueue_command("run_rl", {})["ok"] is True
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if backend.get_snapshot().get("mode") == "RL_ACTIVE":
+                break
+            time.sleep(0.03)
+        assert backend.get_snapshot().get("mode") == "RL_ACTIVE"
+        time.sleep(0.35)
+        stub_vis.ball_present = False
+
+        deadline = time.time() + 4.0
+        runs = []
+        while time.time() < deadline:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=3.0) as r:
+                runs = json.loads(r.read().decode("utf-8"))["runs"]
+            if len(runs) == 1:
+                break
+            time.sleep(0.08)
+        assert len(runs) == 1
+        row = runs[0]
+        assert row["has_wrist_mp4"] is True and row["has_top_mp4"] is True and row["has_side_mp4"] is True
+        assert row["wrist_frames_written"] == row["top_frames_written"] == row["side_frames_written"] > 0
+        assert cam_s.ref_reads > 0
+
+        # HTTP 200 & HTTP 206 Range verification on /api/runs/1/video/side
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs/1/video/side", timeout=3.0) as r200:
+            full_side = r200.read()
+            assert len(full_side) > 400
+        req_206 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/runs/1/video/side",
+            headers={"Range": "bytes=0-255"},
+        )
+        with urllib.request.urlopen(req_206, timeout=3.0) as r206:
+            assert r206.status == 206
+            assert r206.headers.get("Content-Range", "").startswith("bytes 0-255/")
+            assert r206.read() == full_side[:256]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t_http.join(timeout=2.0)
+        backend.stop()
+
+
+def test_save_and_start_rl_atomic_and_hold_ball_alert(tmp_path):
+    """v0.8.0 Real-Backend Forensics Guard:
+    1. Ball resting on paddle in RL Stage HOLD (`rl_policy_enabled=False`) triggers `hold_ball_alert=True` after > 1.2 s.
+    2. `save_and_start_rl` atomically persists `bench_level_calib.json`, clears `hold_ball_alert`, and enters `sag_cal -> RL_ARMED`."""
+    from rl_v2.env_cn2 import ARM_JOINTS
+    from rl_v2.harness.backends import RealHarnessBackend
+    from rl_v2.harness.retract import REAL_HIGH_MARGIN_READY_Q_DEG
+    from rl_v2.vision_net_v3 import VisionV3Prediction
+
+    q_ready = np.array(REAL_HIGH_MARGIN_READY_Q_DEG, dtype=np.float64)
+    gray_frame = np.full((480, 640, 3), 120, dtype=np.uint8)
+    vis_box = {"ball": True}
+
+    class _MockBus:
+        is_calibrated = True
+
+        def __init__(self) -> None:
+            self._pos = {j: float(q_ready[i]) for i, j in enumerate(ARM_JOINTS)}
+            self._pos["gripper"] = 24.0
+            self._torque = {m: 0 for m in (*ARM_JOINTS, "gripper")}
+
+        def connect(self) -> None:
+            return
+
+        def disconnect(self, disable_torque: bool = False) -> None:
+            return
+
+        def read(self, reg: str, motor: str, *, normalize: bool = True, num_retry: int = 0) -> int:
+            if reg == "Torque_Enable":
+                return self._torque.get(motor, 0)
+            if reg == "Status":
+                return 0
+            return 32
+
+        def write(self, reg: str, motor: str, val: float | int, *, normalize: bool = True, num_retry: int = 0) -> None:
+            if reg == "Torque_Enable":
+                self._torque[motor] = int(val)
+
+        def sync_write(self, reg: str, mapping: dict) -> None:
+            if reg == "Goal_Position":
+                for k, v in mapping.items():
+                    self._pos[k] = float(v)
+
+        def sync_read(self, reg: str, normalize: bool = True) -> dict:
+            if reg == "Present_Position":
+                return dict(self._pos)
+            if reg == "Present_Load":
+                return {m: 60 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Current":
+                return {m: 20 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Voltage":
+                return {m: 51 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Temperature":
+                return {m: 30 for m in (*ARM_JOINTS, "gripper")}
+            return {}
+
+    class _MockCam:
+        def read_latest_status(self, stale_timeout_s: float = 0.55):
+            return gray_frame.copy(), time.perf_counter(), 0.01, True
+
+        def close(self) -> None:
+            return
+
+    class _StubV3:
+        def reset(self) -> None:
+            return
+
+        def predict(self, _bgr, is_bgr: bool = True):
+            return VisionV3Prediction(
+                blade_found=True,
+                ball_found=vis_box["ball"],
+                uv_norm=np.array([0.02, -0.02], dtype=np.float64),
+                p_ball=0.96 if vis_box["ball"] else 0.01,
+                p_blade=0.99,
+                blade_center_norm=(0.0, 0.0),
+            )
+
+    bench_path = tmp_path / "bench_level_calib_test.json"
+    cfg = HarnessConfig(
+        mode="real",
+        dry_run=False,
+        prepare_method="teleop",
+        mapper_type="poly2",
+        session_dir=tmp_path / "save_and_start_sess",
+        bench_calib_path=bench_path,
+        leader_port="/dev/ttyACM_MOCK_L",
+        sag_cal_s=0.06,
+        arm_consec_frames=2,
+        real_arm_consec_frames=2,
+        rl_min_blade_consec_frames=2,
+    )
+    f_bus = _MockBus()
+    l_bus = _MockBus()
+    backend = RealHarnessBackend(
+        cfg,
+        follower_factory=lambda _c: type("_F", (), {"bus": f_bus})(),
+        leader_factory=lambda _c: (type("_L", (), {"bus": l_bus})(), "mock leader"),
+        cams_factory=lambda _c: {"wrist": _MockCam()},
+        enable_twin=False,
+    )
+    backend.cnn_v3_runner = _StubV3()
+    backend.cfg.mapper_type = "cnn_v3"
+    backend.start()
+    try:
+        assert backend.ready_evt.wait(timeout=5.0)
+        assert backend.enqueue_command("teleop", {})["ok"] is True
+        time.sleep(0.10)
+        assert backend.enqueue_command("complete_prepare", {})["ok"] is True
+        time.sleep(0.25)
+        st_early = backend.get_snapshot()
+        assert st_early["workflow_stage"] == "rl" and st_early["mode"] == "HOLD"
+        assert st_early["hold_ball_alert"] is False
+
+        # Wait > 1.2 s with ball visible in RL Stage HOLD -> hold_ball_alert MUST become True!
+        deadline_alert = time.time() + 2.5
+        st_alert = {}
+        while time.time() < deadline_alert:
+            st_alert = backend.get_snapshot()
+            if st_alert.get("hold_ball_alert") is True:
+                break
+            time.sleep(0.05)
+        assert st_alert["hold_ball_alert"] is True
+        assert st_alert["hold_ball_visible_s"] >= 1.20
+
+        # Clear ball, click atomic `save_and_start_rl` -> saves bench_level_calib.json & arms RL!
+        vis_box["ball"] = False
+        time.sleep(0.10)
+        r_ss = backend.enqueue_command("save_and_start_rl", {})
+        assert r_ss["ok"] is True
+        assert bench_path.is_file()
+        deadline_arm = time.time() + 3.0
+        st_arm = {}
+        while time.time() < deadline_arm:
+            st_arm = backend.get_snapshot()
+            if st_arm.get("policy_activation_state") == "ACTIVE":
+                break
+            time.sleep(0.04)
+        assert st_arm["bench_calib_loaded"] is True
+        assert st_arm["hold_ball_alert"] is False
+        assert st_arm["mode"] == "RL_ARMED"
+        assert st_arm["policy_activation_state"] == "ACTIVE"
+    finally:
+        backend.stop()
+
+
+def test_real_vision_loop_true_cam_seq_timeout_and_offpath_hsv_and_usb_preflight(tmp_path, monkeypatch):
+    """Stage 0 Vision & USB Topology Gate:
+    1. When `_CamGrabber.wait_next_frame` times out without advancing `cam_seq`, `RealVisionLoop`
+       does NOT re-run CNN and does NOT increment `_RealVisionPacket.seq`.
+    2. In `cnn_v3` mode, `detect_white_ball_on_blade()` is NEVER executed on `RealVisionLoop` (only `RealHudRender`).
+    3. `run_001.npz` records `cam_seq`, `fresh_frame_ratio`, and `blade_top_clipped`.
+    4. `detect_wrist_usb_hub_sharing` warns when `wrist` shares a USB root port/hub with `top`/`ttyACM0`."""
+    import rl_v2.harness.backends as bk_mod
+    from rl_v2.env_cn2 import ARM_JOINTS
+    from rl_v2.harness.backends import RealHarnessBackend
+    from rl_v2.harness.preflight import detect_wrist_usb_hub_sharing
+    from rl_v2.harness.retract import REAL_HIGH_MARGIN_READY_Q_DEG
+    from rl_v2.vision_net_v3 import VisionV3Prediction
+
+    # Part A: Read-only USB hub topology detector (using synthetic platform-xhci by-path strings)
+    shared = detect_wrist_usb_hub_sharing(
+        "platform-xhci-hcd.0-usb-0:2.1:1.0-video-index0",
+        {
+            "top": "platform-xhci-hcd.0-usb-0:2.3:1.0-video-index0",
+            "follower": "platform-xhci-hcd.0-usb-0:2.4:1.0-port0",
+        },
+    )
+    assert shared["checked"] is True and shared["shared"] is True and len(shared["shared_peers"]) == 2
+    isolated = detect_wrist_usb_hub_sharing(
+        "platform-xhci-hcd.0-usb-0:4:1.0-video-index0",
+        {
+            "top": "platform-xhci-hcd.0-usb-0:2.3:1.0-video-index0",
+            "follower": "platform-xhci-hcd.0-usb-0:2.4:1.0-port0",
+        },
+    )
+    assert isolated["checked"] is True and isolated["shared"] is False and isolated["shared_peers"] == []
+
+    # Part B: True cam_seq timeout deduplication & zero on-path HSV in cnn_v3
+    orig_hsv = bk_mod.detect_white_ball_on_blade
+    hsv_threads: list[str] = []
+
+    def _spy_hsv(*args, **kwargs):
+        hsv_threads.append(threading.current_thread().name)
+        return orig_hsv(*args, **kwargs)
+
+    monkeypatch.setattr(bk_mod, "detect_white_ball_on_blade", _spy_hsv)
+
+    q_ready = np.array(REAL_HIGH_MARGIN_READY_Q_DEG, dtype=np.float64)
+    img = np.full((480, 640, 3), 60, dtype=np.uint8)
+    cv2.ellipse(img, (320, 180), (175, 95), 0.0, 0.0, 360.0, (25, 22, 225), -1)
+
+    class _ControlledSeqCam:
+        def __init__(self) -> None:
+            self.seq = 1
+            self.auto_advance = True
+            self._ts = time.perf_counter()
+
+        def read_latest_ref_with_seq(self, stale_timeout_s: float = 0.80):
+            if self.auto_advance:
+                self.seq += 1
+                self._ts = time.perf_counter()
+            return img, self._ts, max(0.0, time.perf_counter() - self._ts), True, self.seq
+
+        def wait_next_frame(self, last_seq: int, *, timeout_s: float = 0.04, stale_timeout_s: float = 0.55):
+            if self.auto_advance:
+                time.sleep(0.012)
+                self.seq += 1
+                self._ts = time.perf_counter()
+            else:
+                time.sleep(min(0.015, timeout_s))
+            return img.copy(), self._ts, max(0.0, time.perf_counter() - self._ts), True, self.seq
+
+        def close(self) -> None:
+            return
+
+    class _MockBus:
+        is_calibrated = True
+
+        def __init__(self) -> None:
+            self._pos = {j: float(q_ready[i]) for i, j in enumerate(ARM_JOINTS)}
+            self._pos["gripper"] = 24.0
+            self._torque = {m: 0 for m in (*ARM_JOINTS, "gripper")}
+
+        def connect(self) -> None:
+            return
+
+        def disconnect(self, disable_torque: bool = False) -> None:
+            return
+
+        def read(self, reg: str, motor: str, *, normalize: bool = True, num_retry: int = 0) -> int:
+            return self._torque.get(motor, 0) if reg == "Torque_Enable" else (0 if reg == "Status" else 32)
+
+        def write(self, reg: str, motor: str, val: float | int, *, normalize: bool = True, num_retry: int = 0) -> None:
+            if reg == "Torque_Enable":
+                self._torque[motor] = int(val)
+
+        def sync_write(self, reg: str, mapping: dict) -> None:
+            if reg == "Goal_Position":
+                for k, v in mapping.items():
+                    self._pos[k] = float(v)
+
+        def sync_read(self, reg: str, normalize: bool = True) -> dict:
+            if reg == "Present_Position":
+                return dict(self._pos)
+            if reg in ("Present_Load", "Present_Current"):
+                return {m: 30 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Voltage":
+                return {m: 51 for m in (*ARM_JOINTS, "gripper")}
+            if reg == "Present_Temperature":
+                return {m: 30 for m in (*ARM_JOINTS, "gripper")}
+            return {}
+
+    class _CountingStubV3:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.ball_on = False
+
+        def reset(self) -> None:
+            return
+
+        def predict(self, _bgr, is_bgr: bool = True):
+            self.calls += 1
+            return VisionV3Prediction(
+                blade_found=True,
+                ball_found=self.ball_on,
+                uv_norm=np.array([0.0, 0.0], dtype=np.float64),
+                p_ball=0.95 if self.ball_on else 0.01,
+                p_blade=0.99,
+                blade_center_norm=(0.0, 0.0),
+            )
+
+    cam = _ControlledSeqCam()
+    stub = _CountingStubV3()
+    sess_dir = tmp_path / "cam_seq_sess"
+    cfg = HarnessConfig(
+        mode="real",
+        dry_run=False,
+        prepare_method="teleop",
+        mapper_type="poly2",
+        session_dir=sess_dir,
+        leader_port="/dev/ttyACM_MOCK_L",
+        sag_cal_s=0.05,
+        arm_consec_frames=2,
+        real_arm_consec_frames=2,
+        rl_min_blade_consec_frames=2,
+    )
+    backend = RealHarnessBackend(
+        cfg,
+        follower_factory=lambda _c: type("_F", (), {"bus": _MockBus()})(),
+        leader_factory=lambda _c: (type("_L", (), {"bus": _MockBus()})(), "mock leader"),
+        cams_factory=lambda _c: {"wrist": cam},
+        enable_twin=False,
+    )
+    backend.cnn_v3_runner = stub
+    backend.cfg.mapper_type = "cnn_v3"
+    backend.start()
+    try:
+        assert backend.ready_evt.wait(timeout=5.0)
+        assert backend.enqueue_command("teleop", {})["ok"] is True
+        time.sleep(0.08)
+        assert backend.enqueue_command("complete_prepare", {})["ok"] is True
+        assert backend.enqueue_command("start_rl_mode", {})["ok"] is True
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            if backend.get_snapshot().get("mode") == "RL_ARMED":
+                break
+            time.sleep(0.03)
+
+        # Freeze camera sequence (`wait_next_frame` times out without new frame): CNN calls & vp.seq MUST NOT advance!
+        cam.auto_advance = False
+        time.sleep(0.06)
+        calls_frozen_0 = stub.calls
+        seq_frozen_0 = backend._vision_pkt.seq
+        time.sleep(0.12)
+        assert stub.calls == calls_frozen_0
+        assert backend._vision_pkt.seq == seq_frozen_0
+
+        # Resume camera frames & trigger RL_ACTIVE run -> drop ball -> check NPZ forensic keys
+        cam.auto_advance = True
+        stub.ball_on = True
+        deadline_rl = time.time() + 3.0
+        while time.time() < deadline_rl:
+            if backend.get_snapshot().get("mode") == "RL_ACTIVE":
+                break
+            time.sleep(0.03)
+        time.sleep(0.22)
+        stub.ball_on = False
+        deadline_end = time.time() + 3.0
+        while time.time() < deadline_end:
+            if len(backend.list_runs()) >= 1:
+                break
+            time.sleep(0.05)
+        assert "RealVisionLoop" not in hsv_threads
+        assert "RealHudRender" in hsv_threads
+        runs_recorded = backend.list_runs()
+        assert len(runs_recorded) >= 1
+        assert "fresh_frame_ratio" in runs_recorded[0]
+        assert "blade_top_clipped" in runs_recorded[0]
+    finally:
+        backend.stop()
+
+    npz_p = sess_dir / "run_001.npz"
+    assert npz_p.is_file()
+    z = np.load(npz_p, allow_pickle=True)
+    for k in ("cam_seq", "fresh_frame_ratio", "blade_top_clipped"):
+        assert k in z.files, f"Missing {k} in run_001.npz"
+    assert 0.2 <= float(z["fresh_frame_ratio"]) <= 1.0

@@ -79,6 +79,12 @@ class HarnessSessionManager:
             w=640,
             h=480,
         )
+        self._standby_jpg_side = _placeholder_jpg(
+            "Side Desk Camera [STANDBY]",
+            "Waiting for connection...",
+            w=640,
+            h=480,
+        )
 
     @property
     def active_backend(self) -> BaseHarnessController | None:
@@ -332,8 +338,11 @@ class HarnessSessionManager:
                 else:
                     preflight_report = self._preflight_fn(cfg_copy, deep_probe=True, real_currently_active=False)
                     preflight_report.setdefault("target", "real")
-                    can_go = bool(preflight_report.get("can_enter_real"))
-                    preflight_report.setdefault("can_connect", can_go)
+                    can_go_real = bool(preflight_report.get("can_enter_real"))
+                    can_go_dry = bool(preflight_report.get("can_enter_dry_run", can_go_real))
+                    can_go = can_go_dry if dry_run else can_go_real
+                    preflight_report.setdefault("can_connect", can_go_real)
+                    preflight_report.setdefault("can_enter_dry_run", can_go_dry)
                 with self._lock:
                     self._last_preflight = preflight_report
                 if not can_go:
@@ -419,7 +428,18 @@ class HarnessSessionManager:
             "can_complete_prepare": False,
             "complete_prepare_blockers": [blocker],
             "can_start_rl_mode": False,
+            "start_rl_mode_blockers": [blocker],
             "can_cancel_rl_mode": False,
+            "fault_alert": {
+                "active": False,
+                "seq": 0,
+                "code": "",
+                "title": "",
+                "detail": "",
+                "can_return_to_rest": False,
+                "ts": "",
+            },
+            "gripper_voltage_warn": "",
             "q_prepare_deg": None,
             "auto_level_progress": 0.0,
             "prepare_auto_rl_progress": 0.0,
@@ -437,7 +457,11 @@ class HarnessSessionManager:
             "supports_mode_switch": True,
             "mode": "STANDBY",
             "dry_run": False,
-            "mapper_type": self.base_cfg.mapper_type,
+            "mapper_type": (
+                ("cnn_v3" if self.base_cfg.vision_net_v3_path.is_file() else "poly2")
+                if self.base_cfg.mapper_type == "auto"
+                else self.base_cfg.mapper_type
+            ),
             "cnn_v3_available": self.base_cfg.vision_net_v3_path.is_file(),
             "prepare_method": self.base_cfg.prepare_method,
             "rl_task_mode": self.base_cfg.rl_task_mode,
@@ -453,6 +477,22 @@ class HarnessSessionManager:
             "lock_and_lift_blockers": [blocker],
             "can_start_juggle": False,
             "juggle_blockers": [blocker],
+            "can_return_to_prepare": False,
+            "can_level_trim": False,
+            "level_trim_visible": False,
+            "level_trim_envelope": {
+                "wrist_flex_deg": 0.0,
+                "wrist_headroom_deg": 85.0,
+                "grasp_sum_deg": 0.0,
+                "status": "ok",
+                "hint_zh": "进入 RL Mode 后可随时微调拍面水平",
+            },
+            "rl_launch_ready": False,
+            "rl_launch_blockers": [blocker],
+            "paddle_grasp_state": "NO_PADDLE",
+            "paddle_grasp_label_zh": "未持拍 (待机)",
+            "policy_activation_state": "INACTIVE",
+            "policy_activation_label_zh": "策略未激活",
             "auto_stop_at_10s": self.base_cfg.auto_stop_at_10s,
             "torque_enabled": False,
             "gripper_holding": False,
@@ -521,8 +561,15 @@ class HarnessSessionManager:
             "safety_alerts": [],
             "posture_warnings": [],
             "posture_ok": True,
+            "grip_scale_warning": "",
             "joint_margin_min_deg": None,
             "joint_margin_worst": None,
+            "top_cam_available": False,
+            "side_cam_available": False,
+            "obs_cams": {
+                "top": {"available": False, "age_ms": 0.0},
+                "side": {"available": False, "age_ms": 0.0},
+            },
             "vision_diag": empty_vision_diag("系统待机中 — 连接 SIM 或 REAL 后开启实时视觉体检"),
             "hw_health": {
                 "hw_fault": False,
@@ -531,6 +578,7 @@ class HarnessSessionManager:
                 "wrist_cam_ok": False,
                 "wrist_cam_age_ms": 0.0,
                 "top_cam_ok": False,
+                "side_cam_ok": False,
             },
             "sim_has_ball": False,
             "sim_ball_gt_uw_mm": [0.0, 0.0],
@@ -579,6 +627,8 @@ class HarnessSessionManager:
             return self._standby_jpg_wrist
         if stream == "mujoco":
             return self._standby_jpg_mujoco
+        if stream == "side":
+            return self._standby_jpg_side
         return self._standby_jpg_top
 
     def list_runs(self) -> list[dict[str, Any]]:

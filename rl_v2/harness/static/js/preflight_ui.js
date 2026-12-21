@@ -127,9 +127,13 @@ export function initPreflightUI({ getLastState, onSessionChanged }) {
       btnDry.style.display = "none";
       btnDry.disabled = true;
     } else {
+      const canDry = !!(pf.can_enter_dry_run ?? pass);
       btnPri.textContent = pass ? "✅ 连接真机 · 进入 Prepare" : "必检未通过 · 不可连接";
       btnDry.style.display = "inline-flex";
-      btnDry.disabled = !pass;
+      btnDry.disabled = !canDry;
+      btnDry.title = canDry
+        ? "零力矩只读体检：查看 6 路实时电压、温度与腕部摄像头画面"
+        : "从臂串口或腕部摄像头未就绪，暂不可进入只读体检";
     }
   };
 
@@ -153,7 +157,7 @@ export function initPreflightUI({ getLastState, onSessionChanged }) {
     badge.innerHTML = '<span class="dot"></span>检测中';
     const sum = document.getElementById("pfSummary");
     sum.className = "pf-summary";
-    sum.textContent = target === "sim" ? "正在检测权重与 MuJoCo 资产..." : "正在执行 5V 舵机总线与 V4L2 双摄只读检测...";
+    sum.textContent = target === "sim" ? "正在检测权重与 MuJoCo 资产..." : "正在执行 5V 舵机总线与 V4L2 三摄只读检测...";
 
     document.getElementById("btnConnectPrimary").disabled = true;
     document.getElementById("btnConnectDryRun").disabled = true;
@@ -225,8 +229,9 @@ export function initPreflightUI({ getLastState, onSessionChanged }) {
       const curSt = getLastState();
       const connectedNow = !!(curSt && curSt.connected);
       const canGo = !!(lastPreflight && (lastPreflight.can_connect ?? lastPreflight.can_enter_real ?? lastPreflight.can_enter_sim));
+      const canDryNow = !!(lastPreflight && (lastPreflight.can_enter_dry_run ?? canGo));
       if (btnPrimary) btnPrimary.disabled = connectedNow || !canGo;
-      if (btnDry) btnDry.disabled = connectedNow || !canGo;
+      if (btnDry) btnDry.disabled = connectedNow || !canDryNow;
       if (btnReprobe) btnReprobe.disabled = false;
       if (btnPickSim) btnPickSim.disabled = connectedNow;
       if (btnPickReal) btnPickReal.disabled = connectedNow;

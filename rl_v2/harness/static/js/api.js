@@ -109,8 +109,14 @@ export function reconnectStreams() {
   const ts = Date.now();
   const w = document.getElementById("imgWrist");
   const m = document.getElementById("imgMujoco");
-  const tp = document.getElementById("imgTopPip");
+  const obsCol = document.getElementById("obsCamCol");
+  const obsVisible = !!(obsCol && obsCol.style.display !== "none");
+  const tp = document.getElementById("imgTopObs");
+  const sd = document.getElementById("imgSideObs");
   if (w) w.src = "/stream/wrist?t=" + ts;
   if (m) m.src = "/stream/mujoco?t=" + ts;
-  if (tp) tp.src = "/stream/top?t=" + ts;
+  if (obsVisible) {
+    if (tp && tp.dataset.streamActive === "1") tp.src = "/stream/top?t=" + ts;
+    if (sd && sd.dataset.streamActive === "1") sd.src = "/stream/side?t=" + ts;
+  }
 }

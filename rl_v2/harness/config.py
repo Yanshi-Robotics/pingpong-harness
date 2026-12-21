@@ -6,6 +6,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 import sys
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BUNDLED_WEIGHTS_DIR = REPO_ROOT / "rl_v2" / "weights"
@@ -54,6 +55,57 @@ def resolve_default_weights_dir() -> Path:
     return DEFAULT_BUNDLED_WEIGHTS_DIR
 
 
+def resolve_local_v3_weights_dir(repo_root: Path = REPO_ROOT) -> Path | None:
+    """Return local V3 Quiet-5V weights directory if trained artifacts exist on disk (gitignored)."""
+    cand = repo_root / "rl_v2" / "outputs" / "v3_20261209" / "weights_v3"
+    if (cand / "controller_v2.pt").is_file():
+        return cand
+    return None
+
+
+def resolve_runtime_weights_dir(explicit_dir: Path | None = None, repo_root: Path = REPO_ROOT) -> Path:
+    """Resolve CLI startup weights dir: explicit arg > SO101_WEIGHTS_DIR > local V3 Quiet-5V > bundled V2.1."""
+    if explicit_dir is not None:
+        return Path(explicit_dir).expanduser()
+    env_dir = os.environ.get("SO101_WEIGHTS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    v3_dir = resolve_local_v3_weights_dir(repo_root=repo_root)
+    if v3_dir is not None:
+        return v3_dir
+    return resolve_default_weights_dir()
+
+
+def resolve_vision_net_v3_path(weights_dir: Path, repo_root: Path = REPO_ROOT) -> Path:
+    """Locate VisionNet V3 weights across the active weights dir and local V3 training outputs."""
+    for cand in (
+        weights_dir / "vision_net_v3.pt",
+        repo_root / "rl_v2" / "outputs" / "v3_20261209" / "weights_v3" / "vision_net_v3.pt",
+        repo_root / "rl_v2" / "outputs" / "v3_20261209" / "state_backup" / "artifacts" / "vision_models" / "vision_net_v3.pt",
+        repo_root / "rl_v2" / "outputs" / "v3_20261209" / "vision_models" / "vision_net_v3.pt",
+    ):
+        if cand.is_file():
+            return cand
+    return weights_dir / "vision_net_v3.pt"
+
+
+def resolve_runtime_mapper_type(
+    requested: str,
+    *,
+    weights_dir: Path,
+    repo_root: Path = REPO_ROOT,
+) -> str:
+    """Resolve `auto` mapper to `cnn_v3` when VisionNet V3 is available locally, else `poly2` / `mlp`."""
+    req = str(requested or "auto").strip().lower()
+    if req in ("poly2", "mlp", "cnn_v3", "cnn_v4"):
+        return req
+    if resolve_vision_net_v3_path(weights_dir, repo_root=repo_root).is_file():
+        return "cnn_v3"
+    if (weights_dir / "poly2_mapper.json").is_file():
+        return "poly2"
+    return "mlp"
+
+
 def resolve_default_session_dir(mode: str) -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     prefix = "real" if mode == "real" else "sim"
@@ -69,16 +121,22 @@ class HarnessConfig:
     host: str = "127.0.0.1"
     port: int = 8180
     fps: float = 30.0
+    teleop_fps: float = 60.0  # Dedicated fast 60 Hz motor loop in TELEOP (matches lerobot-teleoperate; RL/HOLD remain 30 Hz)
+    real_bus_latency_timer_ms: float = 5.0  # Cuts scservo_sdk busy-spin packet timeout from 34 ms -> 12 ms on Linux cdc_acm
 
     # Frozen RL + Vision artifacts
     weights_dir: Path = field(default_factory=resolve_default_weights_dir)
     juggle_weights_dir: Path | None = None  # Optional isolated V1 juggling policy directory
-    mapper_type: str = "poly2"  # "poly2" | "mlp" | "cnn_v3"
-    cnn_ball_thresh: float = 0.85  # Real-video calibrated VisionNet V3 threshold (0% FSM false-arm on 474 glare frames, 100% SIM 6-bg recall)
+    mapper_type: str = "poly2"  # "poly2" | "mlp" | "cnn_v3" | "cnn_v4"
+    cnn_ball_thresh: float = 0.85  # Legacy single VisionNet V3 threshold (CLI compat)
+    cnn_ball_thresh_arm: float = 0.82  # Stage 2 hysteresis arming threshold in RL_ARMED
+    cnn_ball_thresh_track: float = 0.58  # Stage 2 hysteresis tracking retention threshold in RL_ACTIVE
+    cam_exposure_abs: int = 42  # Stage 0 V4L2 manual short exposure (~4.2 ms, eliminates motion blur)
     prepare_method: str = "teleop"  # "manual" (unpowered mounting, Web UI / app default) | "teleop" (legacy default)
     rl_task_mode: str = "balance"  # "balance" (V3 quiet-5V, no tape) | "juggle" (5-15 cm balance-first tapping, tape required)
     juggle_rhythm: str = "steady_pop"  # "steady_pop" (balance->pop->catch->rebalance) | "rhythm_juggle" (continuous + auto-balance rescue)
     juggle_sensor_mode: str = "wrist_only"  # "wrist_only" | "wrist_top_fusion"
+    juggle_controller_mode: str = "smooth_task_juggle"  # "smooth_task_juggle" (5-phase operational-space) | "ppo_juggle"
     bench_calib_path: Path = field(default_factory=lambda: REPO_ROOT / "runs_local" / "bench_level_calib.json")
     scene_xml: Path = DEFAULT_SCENE_XML
     sim_scene_xml: Path = DEFAULT_SIM_SCENE_XML
@@ -93,17 +151,42 @@ class HarnessConfig:
     follower_calibration_dir: Path | None = None
     leader_calibration_dir: Path | None = None
     cameras_json: Path | None = None
+    # Unified STS3215 servo register profile (P=32, D=32 across all 5 arm joints in all modes)
     arm_kp: int = 32
     arm_kd: int = 32
     gripper_kp: int = 16
     gripper_torque_limit: int = 300
+    smooth_arm_kp: int = 32
+    smooth_arm_kd: int = 32
+    smooth_wrist_kp: int = 32
+    smooth_wrist_kd: int = 32
+    smooth_arm_acc: int = 80
+    smooth_wrist_acc: int = 80
+
+    # Balance controller selection & Smooth 2-DoF 3-State EKF + Smith Predictor tuning
+    balance_controller_mode: str = "ppo"  # "ppo" | "smooth_2dof_kf" | "wrist_2dof_residual"
+    residual_gain: float = 1.0  # Stage 5 residual-RL ramp scale in [0.0, 1.0] (0.0 = pure SmoothWristPD base)
+    smooth_vis_lag_steps: int = 2
+    smooth_act_lag_steps: int = 3
+    smooth_tau_pred_s: float = 0.068
+    smooth_max_tilt_deg: float = 17.0
+    smooth_max_int_deg: float = 8.5
+    smooth_lpf_alpha: float = 1.0  # Post-lead heavy LPF removed (1.0 = zero extra phase lag)
+    smooth_max_rate_deg_s: float = 180.0
 
     # RL Trigger & Safety Guardrails
     teleop_max_align_deg: float = 15.0  # Pure FSM default; interactive Start Teleop uses smooth soft-catchup
-    teleop_soft_catchup_deg_per_tick: float = 1.2  # <= 36 deg/s smooth leader catch-up (zero snap, zero alignment deadlock)
+    teleop_soft_catchup_deg_per_tick: float = 3.0  # 90 deg/s offset-decay catch-up at 30 Hz ref (dt-scaled at 60 Hz; zero lag trap)
     action_scale_rad: float = 0.04
-    sag_cal_s: float = 0.8  # Static gravity-sag feed-forward calibration inside RL_ARMED
+    sag_cal_s: float = 0.45  # Active 0.45 s closed-loop Pre-RL gravity-sag nulling inside RL_ARMED
     arm_consec_frames: int = 2  # Bounce-tolerant leaky trigger (2 detections reject 1-frame glare, fast catch on drops)
+    # Real-hardware hand-clearance arming guard (prevents RL firing while fingers are still placing the ball):
+    # None -> auto-enabled in mode=="real", disabled in mode=="sim" (preserves all SIM drop-catch tests!)
+    arm_hand_clearance_enabled: bool | None = None
+    real_arm_consec_frames: int = 3  # Require 3 settled fresh frames (~100 ms) with dual-threshold hysteresis
+    arm_settle_max_step_mm: float = 18.0  # Max per-frame ball jump during arming stability window
+    arm_max_radius_mm: float = 68.0  # Safe inner blade radius for hand-clearance arming
+    grip_scale_warn_ratio: float = 1.32  # Non-blocking advisory threshold when clamped too near blade neck
     lost_drop_frames: int = 8  # Steady-state missed frames (0.27 s) -> immediate HOLD
     catch_window_s: float = 1.2  # Initial post-drop bounce-catching window
     catch_lost_drop_frames: int = 12  # Bounce occlusion grace (0.40 s) during initial catch window
@@ -133,6 +216,9 @@ class HarnessConfig:
     temp_stop_c: float = 58.0
     volt_warn_v: float = 4.5
     volt_stop_v: float = 4.2
+    volt_hard_stop_v: float = 3.8  # Immediate 1-tick brownout stop on true rail collapse (< 3.8 V)
+    volt_stop_consec_ticks: int = 18  # ~0.6 s debounce (3 voltage polls @ 5 Hz) for [3.8, 4.2) V transient dips
+    gripper_min_voltage_v: float = 3.6  # Option A: daisy-chain-tip ID 6 (current-limited gripper) hard floor
     cooldown_warn_s: float = 240.0  # 4-min elevated-torque duty-cycle warning
 
     # Prepare & RL Safety Guardrails (Single Source of Truth)
@@ -142,7 +228,9 @@ class HarnessConfig:
     rl_max_wrist_flex_deg: float = 85.0
     rl_min_voltage_v: float = 4.4
     rl_max_temp_c: float = 55.0
-    real_grip_hold_max_pct: float = 45.0
+    real_grip_hold_min_pct: float = 7.0  # Rejects empty closed jaws (0-6%, e.g. F6=1%); matches GripperGuardConfig
+    real_grip_hold_max_pct: float = 55.0  # Covers bare & tape-wrapped CN-2 CS handles while well below 70% open jaws
+    start_rl_ready_skip_tol_deg: float = 6.0  # Skip redundant move-to-ready when already within <=6 deg of target
     prepare_auto_rl_hold_s: float = 0.8  # Retained for config compatibility (Prepare -> RL is now explicit via Prepare Complete)
     prepare_max_joint_vel_deg_s: float = 8.0
     rl_auto_rearm_cooldown_s: float = 0.6  # Clean empty-blade settle after smoothly returning to q_prepare_deg
@@ -167,15 +255,7 @@ class HarnessConfig:
 
     @property
     def vision_net_v3_path(self) -> Path:
-        for cand in (
-            self.weights_dir / "vision_net_v3.pt",
-            REPO_ROOT / "rl_v2" / "outputs" / "v3_20261209" / "weights_v3" / "vision_net_v3.pt",
-            REPO_ROOT / "rl_v2" / "outputs" / "v3_20261209" / "state_backup" / "artifacts" / "vision_models" / "vision_net_v3.pt",
-            REPO_ROOT / "rl_v2" / "outputs" / "v3_20261209" / "vision_models" / "vision_net_v3.pt",
-        ):
-            if cand.is_file():
-                return cand
-        return self.weights_dir / "vision_net_v3.pt"
+        return resolve_vision_net_v3_path(self.weights_dir, repo_root=REPO_ROOT)
 
     @property
     def juggle_controller_path(self) -> Path:
@@ -202,3 +282,21 @@ class HarnessConfig:
             self.session_dir = resolve_default_session_dir(self.mode)
         self.session_dir.mkdir(parents=True, exist_ok=True)
         return self.session_dir
+
+
+def effective_rail_min_voltage(voltage_v: Any, cfg: HarnessConfig) -> float:
+    """Option A single-source rail voltage evaluator.
+
+    Tracks the minimum across load-bearing arm joints (IDs 1..5). Only folds in
+    daisy-chain-tip gripper ID 6 when it drops below `cfg.gripper_min_voltage_v`
+    (3.6 V), preventing transient end-of-chain cable drop on the current-limited
+    gripper from tripping false brownouts while the 5V arm rail sits at 5.2 V.
+    """
+    vals = [float(x) for x in voltage_v] if voltage_v is not None else []
+    if not vals:
+        return 0.0
+    arm_vals = [v for v in vals[:5] if v > 0.5]
+    arm_min = min(arm_vals) if arm_vals else min(vals)
+    if len(vals) >= 6 and vals[5] > 0.5 and vals[5] < float(cfg.gripper_min_voltage_v):
+        return min(arm_min, vals[5])
+    return arm_min

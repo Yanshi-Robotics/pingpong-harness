@@ -47,11 +47,19 @@ class CapabilityInput:
     prepare_started: bool = False
     rl_policy_enabled: bool = False
     # v0.4.0 Prepare 3-Entry + Universal Power-On Gate + Dual RL Mode
-    prepare_method: str = "teleop"  # "manual" (unpowered) | "teleop" (default for legacy callers)
+    prepare_method: str = "teleop"  # "teleop" (Leader-assisted canonical flow) | legacy "manual"
     rl_task_mode: str = "balance"  # "balance" | "juggle"
     juggle_policy_available: bool = False
     juggle_tape_confirmed: bool = False
     q_deg: tuple[float, ...] | None = None  # Measured 5-joint encoder angles for pre-power-on envelope check
+    # Orthogonal State Tree inputs (paddle grasp & RL policy activation)
+    had_grasped_paddle: bool = False
+    rl_substate: str = ""
+    # Stage 1 Pre-Arming Optical FOV Hard Gate (0.0 / False defaults preserve backward compat for mock tests)
+    blade_scale_ratio: float = 0.0
+    blade_top_clipped: bool = False
+    blade_center_y_px: float = 240.0
+    juggle_sensor_mode: str = "wrist_only"
 
 
 @dataclass
@@ -90,17 +98,38 @@ class CapabilityReport:
     lock_and_lift_blockers: list[str] = field(default_factory=list)
     can_start_juggle: bool = False
     juggle_blockers: list[str] = field(default_factory=list)
+    start_rl_mode_blockers: list[str] = field(default_factory=list)
+    # Orthogonal State Tree outputs (v0.7.0+ unified Teleop flow)
+    paddle_grasp_state: str = "NO_PADDLE"  # "NO_PADDLE" | "GRASPING" | "GRASPED" | "GRASPED_OCCLUDED"
+    paddle_grasp_label_zh: str = "未持拍 (空爪)"
+    policy_activation_state: str = "INACTIVE"  # "INACTIVE" | "PREPARING" | "ACTIVE"
+    policy_activation_label_zh: str = "策略未激活"
+    rl_launch_ready: bool = False
+    rl_launch_blockers: list[str] = field(default_factory=list)
+    can_return_to_prepare: bool = False
+    optical_fov_ok: bool = True
+    optical_fov_blocker: str = ""
 
     def to_state_dict(self) -> dict[str, Any]:
         return {
             "gripper_holding": self.gripper_holding,
             "paddle_grasped": self.paddle_grasped,
+            "paddle_grasp_state": self.paddle_grasp_state,
+            "paddle_grasp_label_zh": self.paddle_grasp_label_zh,
+            "policy_activation_state": self.policy_activation_state,
+            "policy_activation_label_zh": self.policy_activation_label_zh,
+            "rl_launch_ready": self.rl_launch_ready,
+            "rl_launch_blockers": list(self.rl_launch_blockers),
+            "can_return_to_prepare": self.can_return_to_prepare,
+            "optical_fov_ok": self.optical_fov_ok,
+            "optical_fov_blocker": self.optical_fov_blocker,
             "blade_visible_consec": self.blade_visible_consec,
             "can_prepare": self.can_prepare,
             "prepare_blockers": list(self.prepare_blockers),
             "can_complete_prepare": self.can_complete_prepare,
             "complete_prepare_blockers": list(self.complete_prepare_blockers),
             "can_start_rl_mode": self.can_start_rl_mode,
+            "start_rl_mode_blockers": list(self.start_rl_mode_blockers),
             "can_cancel_rl_mode": self.can_cancel_rl_mode,
             "can_teleop": self.can_teleop,
             "teleop_blockers": list(self.teleop_blockers),
@@ -243,12 +272,49 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
     blade_consec = max(0, int(inp.blade_visible_consec))
     blade_stable = bool(inp.wrist_cam_ok and blade_consec >= min_blade_frames)
 
+    grip_pct_f = float(inp.grip_pct)
+    blade_seen = bool(inp.wrist_cam_ok and (inp.blade_visible or blade_stable))
     if is_sim:
         gripper_holding = bool(inp.sim_paddle_grasped)
         paddle_grasped = bool(inp.sim_paddle_grasped)
+        if inp.sim_paddle_grasped:
+            paddle_grasp_state = "GRASPED" if inp.wrist_cam_ok else "GRASPED_OCCLUDED"
+        elif inp.mode == HarnessMode.TELEOP:
+            paddle_grasp_state = "GRASPING"
+        else:
+            paddle_grasp_state = "NO_PADDLE"
     else:
-        gripper_holding = bool(inp.gripper_locked or (float(inp.grip_pct) <= float(cfg.real_grip_hold_max_pct)))
+        grip_in_band = float(cfg.real_grip_hold_min_pct) <= grip_pct_f <= float(cfg.real_grip_hold_max_pct)
+        gripper_holding = bool(
+            grip_in_band or (inp.gripper_locked and grip_pct_f >= float(cfg.real_grip_hold_min_pct))
+        )
         paddle_grasped = bool(gripper_holding and blade_stable)
+        if gripper_holding and blade_seen:
+            paddle_grasp_state = "GRASPED"
+        elif gripper_holding and (inp.had_grasped_paddle or inp.gripper_locked or inp.workflow_stage == "rl"):
+            paddle_grasp_state = "GRASPED_OCCLUDED"
+        elif inp.mode == HarnessMode.TELEOP:
+            paddle_grasp_state = "GRASPING"
+        else:
+            paddle_grasp_state = "NO_PADDLE"
+
+    paddle_grasp_label_zh = {
+        "NO_PADDLE": "未持拍 (空爪)",
+        "GRASPING": "主臂抓拍中",
+        "GRASPED": "已抓握球拍",
+        "GRASPED_OCCLUDED": "已持拍 · 视觉遮挡",
+    }[paddle_grasp_state]
+
+    rl_sub = str(inp.rl_substate or "").strip().lower()
+    if inp.rl_policy_enabled and (rl_sub in ("armed", "active") or inp.mode == HarnessMode.RL_ACTIVE):
+        policy_activation_state = "ACTIVE"
+        policy_activation_label_zh = "策略激活"
+    elif inp.rl_policy_enabled or rl_sub in ("preparing_wait", "moving_to_ready", "sag_cal", "returning_prepare"):
+        policy_activation_state = "PREPARING"
+        policy_activation_label_zh = "策略未激活，准备中"
+    else:
+        policy_activation_state = "INACTIVE"
+        policy_activation_label_zh = "策略未激活"
 
     min_v = float(inp.min_voltage_v)
     max_t = float(inp.max_temp_c)
@@ -316,10 +382,10 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
         teleop_blockers.append("未检测到主臂 (Leader Arm)，请先接入主臂并点击重新检测")
     can_teleop = len(teleop_blockers) == 0
 
-    # ---- 1b. Explicit Prepare Complete Gate (must have started Teleop + grasped + blade visible + healthy 5V) ----
+    # ---- 1b. Lightweight Finish Preparation Gate (zero heavy tilt/vision wall -> instant HOLD so operator can release Leader!) ----
     complete_prepare_blockers: list[str] = []
     if inp.workflow_stage != "prepare":
-        complete_prepare_blockers.append("当前不在 Prepare Mode")
+        complete_prepare_blockers.append("当前不在 Prepare 阶段")
     if inp.estop_active:
         complete_prepare_blockers.append("紧急停止已激活，请先点击「恢复」")
     if inp.retract_active:
@@ -329,57 +395,100 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
     if inp.hw_fault:
         complete_prepare_blockers.append(f"硬件通信异常（{inp.hw_fault_msg or '串口断连'}）")
     if not inp.prepare_started:
-        complete_prepare_blockers.append("请先点击「Start Teleop」开始遥操抓拍并摆好位置")
-    if is_sim:
-        if not inp.sim_paddle_grasped:
-            complete_prepare_blockers.append("尚未持拍：请先用主臂抓取桌面球拍")
-    else:
-        if not gripper_holding:
-            complete_prepare_blockers.append(
-                f"尚未夹紧球拍：夹爪未锁紧且开度 {inp.grip_pct:.0f}% > {cfg.real_grip_hold_max_pct:.0f}%"
-            )
-        if float(inp.wrist_flex_deg) > float(cfg.rl_max_wrist_flex_deg):
-            complete_prepare_blockers.append(
-                f"腕俯角超限（wrist_flex {inp.wrist_flex_deg:.1f}° > {cfg.rl_max_wrist_flex_deg:.0f}°），请先抬平拍面"
-            )
-    if not inp.wrist_cam_ok:
-        complete_prepare_blockers.append("腕部摄像头断流")
-    elif not inp.blade_visible:
-        complete_prepare_blockers.append("腕部视野未检测到红胶皮，请调整拍面使其入镜")
-    if not volt_ok:
-        complete_prepare_blockers.append(f"5V 供电电压过低（{min_v:.2f} V）")
-    if not temp_ok:
-        complete_prepare_blockers.append(f"舵机温度过高（{max_t:.1f} °C）")
+        complete_prepare_blockers.append("请先点击「Prepare（主臂遥操）」开始抓拍准备")
     can_complete_prepare = len(complete_prepare_blockers) == 0
 
-    # ---- 1c. RL Mode 2-Button Gates & Dual-Task Juggling Admission ----
-    real_hold_ok = is_sim or (gripper_holding and float(inp.wrist_flex_deg) <= float(cfg.rl_max_wrist_flex_deg))
-    rl_stage_healthy = (
-        inp.workflow_stage == "rl"
-        and (not inp.estop_active)
-        and (not inp.retract_active)
-        and (not inp.lift_active)
-        and (not inp.dry_run)
-        and (not inp.hw_fault)
-        and inp.wrist_cam_ok
-        and pwr_ok
-        and real_hold_ok
+    # ---- 1c. RL Mode 2-Button Gates + Lightweight 4-Item Launch Check (Start RL Mode -> Preparing vs Policy Active) ----
+    rl_launch_blockers: list[str] = []
+    if inp.estop_active:
+        rl_launch_blockers.append("紧急停止已激活，请先恢复或回 REST")
+    if inp.retract_active:
+        rl_launch_blockers.append("正在平滑回 REST 位姿中")
+    if inp.dry_run:
+        rl_launch_blockers.append("当前为只读体检模式 (Dry-Run)，禁止启动 RL")
+    if inp.hw_fault:
+        rl_launch_blockers.append(f"硬件通信异常（{inp.hw_fault_msg or '串口断连'}）")
+    if not volt_ok:
+        rl_launch_blockers.append(f"5V 主轨供电电压过低（{min_v:.2f} V ≤ {cfg.rl_min_voltage_v:.1f} V）")
+    if not temp_ok:
+        rl_launch_blockers.append(f"舵机温度过高（{max_t:.1f} °C ≥ {cfg.rl_max_temp_c:.0f} °C），请先冷却")
+    if not inp.wrist_cam_ok:
+        rl_launch_blockers.append("腕部摄像头未就绪或断流")
+    if is_sim:
+        if not inp.sim_paddle_grasped:
+            rl_launch_blockers.append("尚未抓握球拍（请点「返回 Prepare」用主臂夹住球拍）")
+        elif not inp.blade_visible:
+            rl_launch_blockers.append("腕摄未检测到红胶皮，请调整拍面使其入镜")
+    else:
+        if not gripper_holding:
+            if grip_pct_f < float(cfg.real_grip_hold_min_pct):
+                rl_launch_blockers.append(
+                    f"检测到空爪闭合（F6={grip_pct_f:.0f}% < {cfg.real_grip_hold_min_pct:.0f}%），请点「返回 Prepare」用主臂夹住球拍"
+                )
+            else:
+                rl_launch_blockers.append(
+                    f"夹爪未夹紧球拍（F6={grip_pct_f:.0f}% > {cfg.real_grip_hold_max_pct:.0f}%），请点「返回 Prepare」用主臂夹住球拍"
+                )
+        if inp.wrist_cam_ok and (not blade_seen):
+            rl_launch_blockers.append("腕部摄像头未看到红胶皮，请确认红胶皮面朝向腕摄")
+
+    # Stage 1 Pre-Arming Optical FOV Hard Gate (REAL wrist-only mode when contour metrics are present)
+    optical_fov_ok = True
+    optical_fov_blocker = ""
+    scale_r = float(inp.blade_scale_ratio) if math.isfinite(float(inp.blade_scale_ratio)) else 0.0
+    is_wrist_only_mode = (
+        str(inp.rl_task_mode).lower() != "juggle"
+        or str(getattr(inp, "juggle_sensor_mode", "wrist_only")).lower() == "wrist_only"
     )
+    has_optical_metrics = (scale_r > 0.0) or bool(inp.blade_top_clipped)
+    if (not is_sim) and is_wrist_only_mode and has_optical_metrics:
+        if bool(inp.blade_top_clipped) or (scale_r > 0.0 and (scale_r > 1.24 or scale_r < 0.78)):
+            optical_fov_ok = False
+            optical_fov_blocker = "拍面过近或远端出画，请回 Prepare 按木柄低位标线重握"
+            rl_launch_blockers.append(optical_fov_blocker)
+
+    rl_launch_ready = len(rl_launch_blockers) == 0
+
+    # Keep Start RL Mode button clickable in RL HOLD so clicking immediately runs the lightweight check
+    # and reports "策略未激活，准备中" (PREPARING) if not yet ready, rather than silently disabling!
+    start_rl_mode_blockers: list[str] = []
+    if inp.workflow_stage != "rl":
+        start_rl_mode_blockers.append("请先完成 Prepare 并定住进入 RL Mode")
+    if inp.estop_active:
+        start_rl_mode_blockers.append("紧急停止已激活，请先恢复或回 REST")
+    if inp.retract_active:
+        start_rl_mode_blockers.append("正在平滑回 REST 位姿中")
+    if inp.dry_run:
+        start_rl_mode_blockers.append("当前为只读体检模式 (Dry-Run)，禁止启动 RL")
+    if inp.hw_fault:
+        start_rl_mode_blockers.append(f"硬件通信异常（{inp.hw_fault_msg or '串口断连'}）")
+    if not optical_fov_ok and optical_fov_blocker:
+        start_rl_mode_blockers.append(optical_fov_blocker)
+
     juggle_blockers: list[str] = []
     if not inp.juggle_policy_available:
         juggle_blockers.append("颠球专用模型（controller_juggle_v1.pt）尚未加载")
     if not inp.juggle_tape_confirmed:
         juggle_blockers.append("请先勾选确认：已使用静电/防滑胶带加固球拍握柄")
-    can_start_juggle = bool(rl_stage_healthy and (not inp.rl_policy_enabled) and len(juggle_blockers) == 0)
+    can_start_juggle = bool(len(start_rl_mode_blockers) == 0 and (not inp.rl_policy_enabled) and len(juggle_blockers) == 0)
 
     is_juggle_task = str(inp.rl_task_mode).lower() == "juggle"
-    can_start_rl_mode = can_start_juggle if is_juggle_task else bool(rl_stage_healthy and (not inp.rl_policy_enabled))
+    if is_juggle_task and juggle_blockers:
+        start_rl_mode_blockers = start_rl_mode_blockers + list(juggle_blockers)
+    can_start_rl_mode = can_start_juggle if is_juggle_task else bool(len(start_rl_mode_blockers) == 0 and (not inp.rl_policy_enabled))
     can_cancel_rl_mode = bool(
         inp.workflow_stage == "rl"
         and (not inp.estop_active)
         and (not inp.retract_active)
-        and (not inp.lift_active)
-        and inp.rl_policy_enabled
+        and (inp.rl_policy_enabled or inp.lift_active)
+    )
+    can_return_to_prepare = bool(
+        inp.workflow_stage == "rl"
+        and (not inp.dry_run)
+        and (not inp.hw_fault)
+        and (not inp.estop_active)
+        and (not inp.retract_active)
+        and inp.mode != HarnessMode.RL_ACTIVE
     )
 
     # ---- 2. Cartesian Micro-Nudge Gate (HOLD-only in Prepare Mode) ----
@@ -460,10 +569,15 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
             rl_blockers.append("尚未持拍：请先通过遥操夹起球拍（或点击「🏓 快捷持拍」）")
     else:
         grasp_ok = gripper_holding
-        if inp.gripper_locked:
+        if inp.gripper_locked and grip_pct_f >= float(cfg.real_grip_hold_min_pct):
             grasp_detail = f"F6 咬合锁定 ({inp.grip_pct:.0f}%)"
         elif grasp_ok:
-            grasp_detail = f"夹爪已夹持 ({inp.grip_pct:.0f}% ≤ {cfg.real_grip_hold_max_pct:.0f}%)"
+            grasp_detail = f"夹爪已夹持 ({inp.grip_pct:.0f}% ∈ [{cfg.real_grip_hold_min_pct:.0f}%, {cfg.real_grip_hold_max_pct:.0f}%])"
+        elif grip_pct_f < float(cfg.real_grip_hold_min_pct):
+            grasp_detail = f"空爪闭合 ({inp.grip_pct:.0f}% < {cfg.real_grip_hold_min_pct:.0f}%)"
+            rl_blockers.append(
+                f"尚未持拍：空爪闭合（F6={inp.grip_pct:.0f}% < {cfg.real_grip_hold_min_pct:.0f}%）"
+            )
         else:
             grasp_detail = f"未夹紧 ({inp.grip_pct:.0f}% > {cfg.real_grip_hold_max_pct:.0f}%)"
             rl_blockers.append(
@@ -530,6 +644,16 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
     pwr_detail = f"{min_v:.2f} V · {max_t:.1f} °C"
     checks.append(ReadinessCheck("power_thermal", "5V 供电/温控", pwr_ok, pwr_detail))
 
+    if has_optical_metrics and (not is_sim) and is_wrist_only_mode:
+        opt_detail = (
+            f"比例 {scale_r:.2f}x · 完整入画"
+            if optical_fov_ok
+            else f"比例 {scale_r:.2f}x" + (" · 远端出画" if inp.blade_top_clipped else " · 超出 [0.78, 1.24]")
+        )
+        checks.append(ReadinessCheck("optical_fov", "拍面光学视野", optical_fov_ok, opt_detail))
+        if not optical_fov_ok and optical_fov_blocker:
+            rl_blockers.append(optical_fov_blocker)
+
     can_run_rl = len(rl_blockers) == 0
 
     return CapabilityReport(
@@ -558,4 +682,14 @@ def evaluate_capabilities(inp: CapabilityInput, cfg: HarnessConfig) -> Capabilit
         lock_and_lift_blockers=lock_and_lift_blockers,
         can_start_juggle=can_start_juggle,
         juggle_blockers=juggle_blockers,
+        start_rl_mode_blockers=start_rl_mode_blockers,
+        paddle_grasp_state=paddle_grasp_state,
+        paddle_grasp_label_zh=paddle_grasp_label_zh,
+        policy_activation_state=policy_activation_state,
+        policy_activation_label_zh=policy_activation_label_zh,
+        rl_launch_ready=rl_launch_ready,
+        rl_launch_blockers=rl_launch_blockers,
+        can_return_to_prepare=can_return_to_prepare,
+        optical_fov_ok=optical_fov_ok,
+        optical_fov_blocker=optical_fov_blocker,
     )

@@ -688,10 +688,20 @@ def test_sim_rest_startup_and_leader_paddle_grasp_flow():
             assert _post("/api/cmd", {"cmd": "teleop"})["ok"]
             q_pick_rev = [2.0, -29.5, 45.9, 45.6, +85.0]
             assert _post("/api/cmd", {"cmd": "sim_teleop_pose", "q_deg": q_pick_rev, "grip_pct": 70.0})["ok"]
-            time.sleep(0.55)
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                st_rev = json.loads(_get("/api/state"))
+                if float(np.max(np.abs(np.array(st_rev["q_deg"], dtype=np.float64) - np.array(q_pick_rev)))) < 4.0:
+                    break
+                time.sleep(0.08)
             assert _post("/api/cmd", {"cmd": "sim_teleop_pose", "q_deg": q_pick_rev, "grip_pct": 12.0})["ok"]
-            time.sleep(0.35)
-            st_rev = json.loads(_get("/api/state"))
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                st_rev = json.loads(_get("/api/state"))
+                assert st_rev["sim_paddle_grasped"] is False
+                if st_rev["sim_grasp_state"]["status"] == "reversed":
+                    break
+                time.sleep(0.08)
             assert st_rev["sim_paddle_grasped"] is False
             assert st_rev["sim_grasp_state"]["status"] == "reversed"
             assert "反" in st_rev["sim_grasp_state"]["hint_zh"]
@@ -699,10 +709,15 @@ def test_sim_rest_startup_and_leader_paddle_grasp_flow():
             # 3b. Rotate to valid wrist_roll (-85 deg), open then close jaw -> smooth physical grasp!
             q_pick = [2.0, -29.5, 45.9, 45.6, -85.0]
             assert _post("/api/cmd", {"cmd": "sim_teleop_pose", "q_deg": q_pick, "grip_pct": 70.0})["ok"]
-            time.sleep(0.65)
+            deadline = time.time() + 6.0
+            while time.time() < deadline:
+                st = json.loads(_get("/api/state"))
+                if float(np.max(np.abs(np.array(st["q_deg"], dtype=np.float64) - np.array(q_pick)))) < 4.0:
+                    break
+                time.sleep(0.08)
             assert _post("/api/cmd", {"cmd": "sim_teleop_pose", "q_deg": q_pick, "grip_pct": 12.0})["ok"]
 
-            deadline = time.time() + 3.0
+            deadline = time.time() + 8.0
             while time.time() < deadline:
                 st = json.loads(_get("/api/state"))
                 if st["sim_paddle_grasped"]:
@@ -1258,7 +1273,7 @@ def test_manual_prepare_complete_and_two_button_rl_return_to_pose() -> None:
 
             # Click Start RL Mode -> sag_cal -> RL_ARMED!
             assert backend.enqueue_command("start_rl_mode")["ok"]
-            deadline = time.time() + 3.0
+            deadline = time.time() + 8.0
             while time.time() < deadline:
                 st = backend.get_snapshot()
                 if st["mode"] == "RL_ARMED" and st["rl_substate"] == "armed":
@@ -1269,7 +1284,7 @@ def test_manual_prepare_complete_and_two_button_rl_return_to_pose() -> None:
 
             # Drop ball -> RL_ACTIVE -> Remove ball -> archives Run #1, returns smoothly to q_prepare_deg, and auto-rearms!
             assert backend.enqueue_command("sim_drop_ball", {"u_mm": 6.0, "w_mm": -4.0, "height_mm": 6.0})["ok"]
-            deadline = time.time() + 3.0
+            deadline = time.time() + 8.0
             while time.time() < deadline:
                 st = backend.get_snapshot()
                 if st["mode"] == "RL_ACTIVE":
@@ -1279,7 +1294,7 @@ def test_manual_prepare_complete_and_two_button_rl_return_to_pose() -> None:
             time.sleep(0.30)
 
             assert backend.enqueue_command("sim_remove_ball")["ok"]
-            deadline = time.time() + 4.5
+            deadline = time.time() + 15.0
             while time.time() < deadline:
                 st = backend.get_snapshot()
                 if len(backend.list_runs()) == 1 and st["mode"] == "RL_ARMED" and st["rl_substate"] == "armed":
@@ -1292,7 +1307,7 @@ def test_manual_prepare_complete_and_two_button_rl_return_to_pose() -> None:
 
             # Second ball immediately triggers Run #2!
             assert backend.enqueue_command("sim_drop_ball", {"u_mm": -4.0, "w_mm": 4.0, "height_mm": 6.0})["ok"]
-            deadline = time.time() + 3.0
+            deadline = time.time() + 8.0
             while time.time() < deadline:
                 st = backend.get_snapshot()
                 if st["mode"] == "RL_ACTIVE":

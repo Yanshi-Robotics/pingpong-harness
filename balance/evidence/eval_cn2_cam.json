@@ -1,0 +1,44 @@
+{
+  "paddle": {
+    "model": "YINHE CN-2 CS (Children's 5-Ply Wood Short-Handle Penhold, Single-Sided Rubber)",
+    "mass_kg": 0.118,
+    "diameter_mm": 146.0,
+    "blade_z_m": -0.198,
+    "com_gripper_mm": [
+      9.5,
+      0.0,
+      -155.0
+    ],
+    "inertia_diag_kg_m2": [
+      0.00038,
+      0.00023,
+      0.00056
+    ]
+  },
+  "results": {
+    "cn2_safe_ret_cam_rubber_0876": {
+      "name": "CN2 Rubber UP @ Q_SAFE_RET (0.876)",
+      "pose_key": "Q_SAFE_RET",
+      "face": "rubber_red",
+      "r_corr_sim": 1.086,
+      "total_episodes": 120,
+      "total_success": 117,
+      "success_rate": 0.975,
+      "mean_pos_mae_mm": 11.67,
+      "mean_sat_frac": 0.0152,
+      "elapsed_s": 11.66
+    },
+    "cn2_safe_ret_cam_wood_0876": {
+      "name": "CN2 Wood Back UP @ Q_SAFE_RET (0.876)",
+      "pose_key": "Q_SAFE_RET",
+      "face": "wood_back",
+      "r_corr_sim": 1.086,
+      "total_episodes": 120,
+      "total_success": 117,
+      "success_rate": 0.975,
+      "mean_pos_mae_mm": 11.69,
+      "mean_sat_frac": 0.0171,
+      "elapsed_s": 11.35
+    }
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "note": "Full 120-episode pure-CPU (Mesa llvmpipe) wrist-camera closed-loop evaluation of matte-black R2-Align136-Solid (46.92 g, Ø136 mm, z=-215 mm, X_top=+13 mm) with unmodified upstream weights/estimator.pt + weights/controller.pt.",
+  "seed_protocol": "seed=10000..10039 x latency=0,2,4 (120 episodes), servo_rand=True, cam_rand=0.3",
+  "cad_source": "paddle/deliverables/cad_audit.json",
+  "results": {
+    "r2_136_cam_5v_1348": {
+      "name": "r2_136_cam_5v_1348",
+      "preset": "R2-Align136-Solid",
+      "mass_g": 46.92,
+      "diameter_mm": 136.0,
+      "forcerange_nm": 1.348,
+      "total_episodes": 120,
+      "total_success": 115,
+      "success_rate": 0.9583,
+      "mean_len": 289.1,
+      "mean_dist_mm": 13.8,
+      "est_err_u_cm": 0.422,
+      "est_err_w_cm": 1.103,
+      "est_err_du_cm_s": 0.7,
+      "est_err_dw_cm_s": 0.97,
+      "mean_sat_frac": 0.0034,
+      "elapsed_s": 662.22,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.7,
+          "mean_dist_mm": 12.5,
+          "est_err_u_cm": 0.417,
+          "est_err_w_cm": 1.092,
+          "mean_sat_frac": 0.0023
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.3,
+          "mean_dist_mm": 13.1,
+          "est_err_u_cm": 0.427,
+          "est_err_w_cm": 1.12,
+          "mean_sat_frac": 0.0056
+        },
+        "4": {
+          "success": 37,
+          "episodes": 40,
+          "success_rate": 0.925,
+          "mean_len": 280.2,
+          "mean_dist_mm": 15.9,
+          "est_err_u_cm": 0.423,
+          "est_err_w_cm": 1.097,
+          "mean_sat_frac": 0.0022
+        }
+      }
+    },
+    "r2_136_cam_5v_0876_peak65": {
+      "name": "r2_136_cam_5v_0876_peak65",
+      "preset": "R2-Align136-Solid",
+      "mass_g": 46.92,
+      "diameter_mm": 136.0,
+      "forcerange_nm": 0.876,
+      "total_episodes": 120,
+      "total_success": 114,
+      "success_rate": 0.95,
+      "mean_len": 286.8,
+      "mean_dist_mm": 14.3,
+      "est_err_u_cm": 0.416,
+      "est_err_w_cm": 1.087,
+      "est_err_du_cm_s": 0.72,
+      "est_err_dw_cm_s": 0.98,
+      "mean_sat_frac": 0.0232,
+      "elapsed_s": 677.45,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.6,
+          "mean_dist_mm": 12.7,
+          "est_err_u_cm": 0.413,
+          "est_err_w_cm": 1.08,
+          "mean_sat_frac": 0.0183
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.3,
+          "mean_dist_mm": 12.9,
+          "est_err_u_cm": 0.413,
+          "est_err_w_cm": 1.085,
+          "mean_sat_frac": 0.0179
+        },
+        "4": {
+          "success": 36,
+          "episodes": 40,
+          "success_rate": 0.9,
+          "mean_len": 273.5,
+          "mean_dist_mm": 17.3,
+          "est_err_u_cm": 0.421,
+          "est_err_w_cm": 1.097,
+          "mean_sat_frac": 0.0333
+        }
+      }
+    }
+  }
+}

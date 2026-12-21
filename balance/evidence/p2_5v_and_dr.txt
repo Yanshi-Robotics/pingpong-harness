@@ -1,0 +1,25 @@
+=== PART A: VOLTAGE / TORQUE COMPARISON (90g paddle, matched 200 seeds) ===
+[baseline_335_dr             ] 195/200 ( 97.5%) | len=293.1 | dist= 13.2mm | maxF=1.302Nm (el=1.043, wr=0.542) | sat=  0.0% | drop=  7.5mm (3.4s)
+[12v_294_fixed               ] 195/200 ( 97.5%) | len=293.1 | dist= 13.2mm | maxF=1.310Nm (el=1.035, wr=0.540) | sat=  0.0% | drop=  7.5mm (3.5s)
+[74v_191_fixed               ] 195/200 ( 97.5%) | len=293.1 | dist= 13.2mm | maxF=1.273Nm (el=1.047, wr=0.555) | sat=  0.1% | drop=  7.6mm (3.5s)
+[5v_1348_fixed_90g           ] 195/200 ( 97.5%) | len=293.1 | dist= 13.2mm | maxF=1.166Nm (el=1.039, wr=0.613) | sat=  0.6% | drop=  7.6mm (3.5s)
+[5v_1348_dr_90g              ] 182/200 ( 91.0%) | len=278.7 | dist= 17.2mm | maxF=1.045Nm (el=0.976, wr=0.584) | sat=  0.2% | drop=  7.8mm (3.5s)
+[5v_0876_peak65_90g          ] 182/200 ( 91.0%) | len=277.5 | dist= 16.0mm | maxF=0.876Nm (el=0.876, wr=0.568) | sat= 33.8% | drop=  8.2mm (3.3s)
+[5v_0350_cont_90g            ]   0/200 (  0.0%) | len= 15.9 | dist= 79.1mm | maxF=0.350Nm (el=0.350, wr=0.350) | sat=100.0% | drop=175.2mm (1.0s)
+[47v_1267_fixed_90g          ] 195/200 ( 97.5%) | len=293.1 | dist= 13.2mm | maxF=1.135Nm (el=1.036, wr=0.613) | sat=  0.8% | drop=  7.6mm (3.4s)
+
+=== PART B: DR & PADDLE-MASS ABLATION (matched seeds; paddle mass is NOT randomized in upstream DR) ===
+[dr_full_90g_335             ] 195/200 ( 97.5%) | len=293.1 | dist= 13.2mm | maxF=1.302Nm (el=1.043, wr=0.542) | sat=  0.0% | drop=  7.5mm (3.5s)
+[no_domain_rand_90g          ] 200/200 (100.0%) | len=300.0 | dist=  1.7mm | maxF=2.263Nm (el=1.927, wr=1.160) | sat=  0.1% | drop=  4.9mm (3.2s)
+[max_latency_0_only          ]  39/40  ( 97.5%) | len=293.1 | dist= 14.4mm | maxF=1.402Nm (el=1.159, wr=0.540) | sat=  0.0% | drop=  5.7mm (1.4s)
+[no_servo_rand_90g           ] 200/200 (100.0%) | len=300.0 | dist=  9.5mm | maxF=2.907Nm (el=2.224, wr=1.293) | sat=  0.3% | drop=  7.0mm (3.6s)
+[no_ball_noise_90g           ] 199/200 ( 99.5%) | len=298.6 | dist=  2.2mm | maxF=1.270Nm (el=1.038, wr=0.511) | sat=  0.0% | drop=  7.1mm (3.1s)
+[paddle_150g_335             ] 195/200 ( 97.5%) | len=293.0 | dist= 13.2mm | maxF=1.554Nm (el=1.322, wr=0.719) | sat=  0.0% | drop=  9.0mm (3.4s)
+[paddle_200g_335             ] 194/200 ( 97.0%) | len=291.6 | dist= 13.5mm | maxF=1.767Nm (el=1.560, wr=0.879) | sat=  0.0% | drop= 10.4mm (3.4s)
+[paddle_150g_5v_1348         ] 195/200 ( 97.5%) | len=293.0 | dist= 13.2mm | maxF=1.311Nm (el=1.276, wr=0.767) | sat=  2.1% | drop=  9.2mm (3.4s)
+[paddle_200g_5v_1348         ] 192/200 ( 96.0%) | len=288.8 | dist= 14.1mm | maxF=1.347Nm (el=1.346, wr=0.887) | sat= 11.5% | drop= 11.4mm (3.4s)
+[paddle_200g_5v_0876         ]   0/200 (  0.0%) | len= 18.1 | dist= 77.0mm | maxF=0.876Nm (el=0.876, wr=0.805) | sat= 98.4% | drop= 98.4mm (1.1s)
+[paddle_200g_74v_191         ] 194/200 ( 97.0%) | len=291.6 | dist= 13.5mm | maxF=1.668Nm (el=1.568, wr=0.897) | sat=  0.3% | drop= 10.4mm (3.4s)
+[paddle_200g_12v_294         ] 194/200 ( 97.0%) | len=291.6 | dist= 13.5mm | maxF=1.749Nm (el=1.570, wr=0.877) | sat=  0.0% | drop= 10.4mm (3.4s)
+
+Saved P2 evidence to balance/evidence/p2_5v_and_dr_summary.json

@@ -1,0 +1,7 @@
+
+controller.pt on estimator weights/estimator.pt | servo_rand True cam_rand 0.3 | 40 episodes per row | nudges 0 | blob radius x1.0
+ latency   success   len  final dist   est err u/w (cm), du/dw (cm/s)
+       0   40/40     300      9.1 mm   0.35 / 1.03, 0.6 / 1.0
+       2   38/40     287     12.2 mm   0.36 / 1.04, 0.7 / 1.1
+       4   37/40     280     14.0 mm   0.36 / 1.04, 0.9 / 1.2
+     all  115/120    289     11.8 mm   0.36 / 1.03, 0.7 / 1.1

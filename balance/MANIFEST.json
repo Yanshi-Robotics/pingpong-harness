@@ -1,0 +1,283 @@
+{
+  "schemaVersion": 1,
+  "upstream": {
+    "repository": "https://github.com/zecice/so101-pingpong-balance",
+    "commit": "a2e6f88b50e97b93e492debe4279d6047add6716",
+    "commitDate": "2026-11-08T23:53:01+01:00",
+    "commitSubject": "README: correct training hardware",
+    "vendoredAt": "2026-11-22",
+    "uvLockPreserved": true
+  },
+  "licenses": {
+    "code_and_weights": {
+      "spdx": "MIT",
+      "file": "LICENSE",
+      "scope": "sim/, perception/, hardware/, weights/, pyproject.toml, README.md"
+    },
+    "so101_robot_model": {
+      "spdx": "Apache-2.0",
+      "file": "assets/so101/LICENSE",
+      "source": "https://github.com/TheRobotStudio/SO-ARM100 (Simulation/SO101)",
+      "scope": "assets/so101/assets/*.stl, arm links/joints in assets/so101/so101_new_calib_paddle.xml"
+    },
+    "paddle_mesh": {
+      "spdx": "MIT",
+      "file": "assets/so101/assets/PADDLE_LICENSE.txt",
+      "scope": "assets/so101/assets/paddle_Material_00{4,5,6}.obj"
+    }
+  },
+  "fileCount": 50,
+  "totalBytes": 19975491,
+  "files": [
+    {
+      "path": ".gitignore",
+      "bytes": 315,
+      "sha256": "8f0cb6b12ea443f3b9297da4e3fb68c0d2cba8b81606894cc19a775ddde0c315"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 1063,
+      "sha256": "e41ac9d3da4ba1153beefb3e66fbf7c2dda97654da5a2a1f9f6fea734c6bd573"
+    },
+    {
+      "path": "README.md",
+      "bytes": 6948,
+      "sha256": "ade6bb1bd3b537bcc8a24a47c6580a606f67f676ed3adc4b2940a11623941a4a"
+    },
+    {
+      "path": "assets/demo.gif",
+      "bytes": 1732679,
+      "sha256": "2f4037edbf8bc23615138dd39d13705623447f0fc81719b8e893ddfe87fc4990"
+    },
+    {
+      "path": "assets/so101/LICENSE",
+      "bytes": 11357,
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "path": "assets/so101/README.md",
+      "bytes": 962,
+      "sha256": "7aa4b19e804e4c46ad0758dee639ac1a2a4a73f4c2e01435a0c0ae5b833a2b77"
+    },
+    {
+      "path": "assets/so101/assets/PADDLE_LICENSE.txt",
+      "bytes": 1335,
+      "sha256": "425638a1c075c2294378cc411e3a8d6a4812bfabd71cca6c2e2dce803324c8a2"
+    },
+    {
+      "path": "assets/so101/assets/base_motor_holder_so101_v1.stl",
+      "bytes": 1877084,
+      "sha256": "8cd2f241037ea377af1191fffe0dd9d9006beea6dcc48543660ed41647072424"
+    },
+    {
+      "path": "assets/so101/assets/base_so101_v2.stl",
+      "bytes": 471584,
+      "sha256": "bb12b7026575e1f70ccc7240051f9d943553bf34e5128537de6cd86fae33924d"
+    },
+    {
+      "path": "assets/so101/assets/motor_holder_so101_base_v1.stl",
+      "bytes": 1129384,
+      "sha256": "31242ae6fb59d8b15c66617b88ad8e9bded62d57c35d11c0c43a70d2f4caa95b"
+    },
+    {
+      "path": "assets/so101/assets/motor_holder_so101_wrist_v1.stl",
+      "bytes": 1052184,
+      "sha256": "887f92e6013cb64ea3a1ab8675e92da1e0beacfd5e001f972523540545e08011"
+    },
+    {
+      "path": "assets/so101/assets/moving_jaw_so101_v1.stl",
+      "bytes": 1413584,
+      "sha256": "785a9dded2f474bc1d869e0d3dae398a3dcd9c0c345640040472210d2861fa9d"
+    },
+    {
+      "path": "assets/so101/assets/paddle_Material_004.obj",
+      "bytes": 152254,
+      "sha256": "b60e742453a674058e3acda5e7a291446300797ff7218a901d7a5f1d167c1d99"
+    },
+    {
+      "path": "assets/so101/assets/paddle_Material_005.obj",
+      "bytes": 5499,
+      "sha256": "3dd6208195b6a2f5bd0bdf84bcb7de2a5b1083fdee1e9b447111d9e4ee2ec990"
+    },
+    {
+      "path": "assets/so101/assets/paddle_Material_006.obj",
+      "bytes": 5732,
+      "sha256": "45a7d8c101b0df75f2f31f3d944fa88faefbb2e8cd94a5559073cdb2bcab3d58"
+    },
+    {
+      "path": "assets/so101/assets/rotation_pitch_so101_v1.stl",
+      "bytes": 883684,
+      "sha256": "9be900cc2a2bf718102841ef82ef8d2873842427648092c8ed2ca1e2ef4ffa34"
+    },
+    {
+      "path": "assets/so101/assets/sts3215_03a_no_horn_v1.stl",
+      "bytes": 865884,
+      "sha256": "75ef3781b752e4065891aea855e34dc161a38a549549cd0970cedd07eae6f887"
+    },
+    {
+      "path": "assets/so101/assets/sts3215_03a_v1.stl",
+      "bytes": 954084,
+      "sha256": "a37c871fb502483ab96c256baf457d36f2e97afc9205313d9c5ab275ef941cd0"
+    },
+    {
+      "path": "assets/so101/assets/under_arm_so101_v1.stl",
+      "bytes": 1975884,
+      "sha256": "d01d1f2de365651dcad9d6669e94ff87ff7652b5bb2d10752a66a456a86dbc71"
+    },
+    {
+      "path": "assets/so101/assets/upper_arm_so101_v1.stl",
+      "bytes": 1303484,
+      "sha256": "475056e03a17e71919b82fd88ab9a0b898ab50164f2a7943652a6b2941bb2d4f"
+    },
+    {
+      "path": "assets/so101/assets/waveshare_mounting_plate_so101_v2.stl",
+      "bytes": 62784,
+      "sha256": "e197e24005a07d01bbc06a8c42311664eaeda415bf859f68fa247884d0f1a6e9"
+    },
+    {
+      "path": "assets/so101/assets/wrist_camera_mount_so101_v1.stl",
+      "bytes": 173884,
+      "sha256": "e17a626158951ac8cdf8d960962c1a3c8bf23b64635a02f88b62016fe895cef8"
+    },
+    {
+      "path": "assets/so101/assets/wrist_camera_so101_v1.stl",
+      "bytes": 128934,
+      "sha256": "1147857bb136876c81f98d18b533342bae2383f0e23bec216064c9f093bd3577"
+    },
+    {
+      "path": "assets/so101/assets/wrist_roll_follower_so101_v1.stl",
+      "bytes": 1439884,
+      "sha256": "4b17b410a12d64ec39554abc3e8054d8a97384b2dc4a8d95a5ecb2a93670f5f4"
+    },
+    {
+      "path": "assets/so101/assets/wrist_roll_pitch_so101_v2.stl",
+      "bytes": 2699784,
+      "sha256": "6c7ec5525b4d8b9e397a30ab4bb0037156a5d5f38a4adf2c7d943d6c56eda5ae"
+    },
+    {
+      "path": "assets/so101/scene_balance.xml",
+      "bytes": 1743,
+      "sha256": "033f928da855322737596398ea03e00cd55896be6596b9c897d40e9195d1bf5d"
+    },
+    {
+      "path": "assets/so101/so101_new_calib_paddle.xml",
+      "bytes": 18769,
+      "sha256": "839bccc6d08c6192bff66783b046f555739d68c12ec6df68f7ce8336700afade"
+    },
+    {
+      "path": "hardware/__init__.py",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "hardware/camera.py",
+      "bytes": 647,
+      "sha256": "77f9ee63a8c8b6aa468d70ae16f6e754fdac27e2434cf29deee407377940b5f1"
+    },
+    {
+      "path": "hardware/home_example.json",
+      "bytes": 234,
+      "sha256": "37e8ca1ef2eea68d43b12862b1f1dbc70bfd02dd150e3a69d5ae6c8246d1ac2d"
+    },
+    {
+      "path": "hardware/measure_latency.py",
+      "bytes": 4913,
+      "sha256": "4ee37d18ea89f88375248f93d6168ae72016b54843cc5f8fd48a2678e3359f00"
+    },
+    {
+      "path": "hardware/pose_guide.py",
+      "bytes": 3020,
+      "sha256": "4dd98554e244bc39a91f8f96f96c01ea8b33132fabe1f2bce9bcab4b77c088b0"
+    },
+    {
+      "path": "hardware/run_real.py",
+      "bytes": 19742,
+      "sha256": "5efcda9327235696ea0d5c3828f9e71f58ff2d366dc1343c5e26261382032a20"
+    },
+    {
+      "path": "hardware/torque_off.py",
+      "bytes": 1070,
+      "sha256": "73268a2d759a5ec2537041b80834469a3451538ef8459c51481035d45cc3242d"
+    },
+    {
+      "path": "perception/__init__.py",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "perception/detector.py",
+      "bytes": 1751,
+      "sha256": "a760d9862f50c48da4c7829469e0210d62c8c700058388714bf6540ec6b62742"
+    },
+    {
+      "path": "perception/estimator.py",
+      "bytes": 13438,
+      "sha256": "f611c395c26089fdb2d63b2b7dc4f7990a79d78b625a5d71aba78f4482cf1620"
+    },
+    {
+      "path": "pyproject.toml",
+      "bytes": 698,
+      "sha256": "0baed3e302ee2c02954d29795eec86d282491b2f1ce7cc8feb381acbaa76aec6"
+    },
+    {
+      "path": "sim/__init__.py",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "sim/env.py",
+      "bytes": 18652,
+      "sha256": "84b9eed8dee9ddbe151212927c81c15812deaa23137faeb1302dce0984c82324"
+    },
+    {
+      "path": "sim/eval_policy.py",
+      "bytes": 3959,
+      "sha256": "1d7f43626e0ef0687f6e55d45e540833b4234026d04817944c221411a4196f2e"
+    },
+    {
+      "path": "sim/policies.py",
+      "bytes": 1052,
+      "sha256": "444e1a31cdfe682fe37caa20ea398e658def7f42496143722390b16867a90c26"
+    },
+    {
+      "path": "sim/ppo.py",
+      "bytes": 4065,
+      "sha256": "3717c8f5ffe0a8955b1cefb483c07bba540158f9e6af48e74e5c0e1b186fc186"
+    },
+    {
+      "path": "sim/ram.py",
+      "bytes": 338,
+      "sha256": "c8487e4608d226975eb0fadc3618ecc7ff680b8ab6bae8c75d3e66310930bfee"
+    },
+    {
+      "path": "sim/train_controller.py",
+      "bytes": 10446,
+      "sha256": "8f691b00ecebd43ef7a741436de79c2773c62cf077a6cb5e93609081628a00ab"
+    },
+    {
+      "path": "sim/vec_env.py",
+      "bytes": 3758,
+      "sha256": "23acc85e3eecc92158c60476b30a389cfd9693bcfb1d6b9e49befc4654ff63d4"
+    },
+    {
+      "path": "sim/view_controller.py",
+      "bytes": 3014,
+      "sha256": "e62e1842ba09d2a2547567d8a2fc66597f81248c1738b5431c439e0276424b74"
+    },
+    {
+      "path": "uv.lock",
+      "bytes": 366442,
+      "sha256": "7fd5a95347721d4938695aeee9899290b7302349ff614c88c522ab95c844c7bc"
+    },
+    {
+      "path": "weights/controller.pt",
+      "bytes": 599605,
+      "sha256": "a7019d5d1d1bc8911a4aed9bf2dfe80d758daa3b81554ec95c6d6acdca603c43"
+    },
+    {
+      "path": "weights/estimator.pt",
+      "bytes": 547881,
+      "sha256": "0155ea25ad4c0247e7ea8e055ad71981442d665ff899d81d74763efd27e780fd"
+    }
+  ]
+}

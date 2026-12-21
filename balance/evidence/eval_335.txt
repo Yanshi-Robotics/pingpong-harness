@@ -1,0 +1,9 @@
+
+balance/weights/controller.pt | 40 episodes per row | nudges/episode 0 | training randomization
+ latency   success   len  final dist
+       0   39/40     293     11.0 mm
+       1   39/40     293     10.9 mm
+       2   39/40     293     11.0 mm
+       3   39/40     293     11.0 mm
+       4   39/40     293     10.9 mm
+     all  195/200    293     10.9 mm

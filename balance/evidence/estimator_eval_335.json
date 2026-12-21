@@ -1,0 +1,58 @@
+{
+  "command": "CUDA_VISIBLE_DEVICES='' __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json MUJOCO_EGL_DEVICE_ID=2 MUJOCO_GL=egl uv run python -m perception.estimator --eval weights/estimator.pt --latency 0,2,4 --workers 4 --servo-rand --episodes 40",
+  "renderer": "Mesa llvmpipe (CPU software EGL, zero GPU)",
+  "mujoco_version": "3.17.0",
+  "forcerange_nm": 3.35,
+  "dr_forcerange_nm": [
+    2.01,
+    3.35
+  ],
+  "servo_rand": true,
+  "cam_rand": 0.3,
+  "episodes_per_latency": 40,
+  "total_episodes": 120,
+  "total_success": 115,
+  "success_rate": 0.9583,
+  "mean_length": 289,
+  "mean_final_dist_mm": 11.8,
+  "mean_est_err_u_cm": 0.36,
+  "mean_est_err_w_cm": 1.03,
+  "mean_est_err_du_cm_s": 0.7,
+  "mean_est_err_dw_cm_s": 1.1,
+  "by_latency": [
+    {
+      "latency": 0,
+      "success": 40,
+      "episodes": 40,
+      "mean_len": 300,
+      "final_dist_mm": 9.1,
+      "est_err_u_cm": 0.35,
+      "est_err_w_cm": 1.03,
+      "est_err_du_cm_s": 0.6,
+      "est_err_dw_cm_s": 1.0
+    },
+    {
+      "latency": 2,
+      "success": 38,
+      "episodes": 40,
+      "mean_len": 287,
+      "final_dist_mm": 12.2,
+      "est_err_u_cm": 0.36,
+      "est_err_w_cm": 1.04,
+      "est_err_du_cm_s": 0.7,
+      "est_err_dw_cm_s": 1.1
+    },
+    {
+      "latency": 4,
+      "success": 37,
+      "episodes": 40,
+      "mean_len": 280,
+      "final_dist_mm": 14.0,
+      "est_err_u_cm": 0.36,
+      "est_err_w_cm": 1.04,
+      "est_err_du_cm_s": 0.9,
+      "est_err_dw_cm_s": 1.2
+    }
+  ],
+  "raw_log": "evidence/estimator_eval_335.txt"
+}

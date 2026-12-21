@@ -1,0 +1,1528 @@
+{
+  "note": "Matched-seed pure-CPU controller evaluation comparing upstream 3.35 N·m vs 5V/4.7V/7.4V/12V and DR / unrandomized paddle-mass (90g/150g/200g) ablations. Does NOT claim reproduction of 113/120 camera-loop results on 5V hardware; zecice physical kit voltage remains unverified.",
+  "seed_protocol": "seed=10000..10039 x latency=0,1,2,3,4 (200 episodes; 40 episodes for max_latency=0)",
+  "voltage_comparison_90g": {
+    "baseline_335_dr": {
+      "name": "baseline_335_dr",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 3.35,
+        "fixed_forcerange": false,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 195,
+      "success_rate": 0.975,
+      "mean_len": 293.1,
+      "mean_dist_mm": 13.2,
+      "mean_max_force_nm": 1.302,
+      "mean_elbow_peak_nm": 1.043,
+      "mean_wrist_peak_nm": 0.542,
+      "mean_sat_frac": 0.0,
+      "mean_max_z_drop_mm": 7.55,
+      "elapsed_s": 3.44,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.2,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.272,
+          "mean_sat_frac": 0.0
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.294,
+          "mean_sat_frac": 0.0
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.281,
+          "mean_sat_frac": 0.0
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.332,
+          "mean_sat_frac": 0.0
+        },
+        "4": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.3,
+          "mean_max_force_nm": 1.33,
+          "mean_sat_frac": 0.0
+        }
+      }
+    },
+    "12v_294_fixed": {
+      "name": "12v_294_fixed",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 2.94,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 195,
+      "success_rate": 0.975,
+      "mean_len": 293.1,
+      "mean_dist_mm": 13.2,
+      "mean_max_force_nm": 1.31,
+      "mean_elbow_peak_nm": 1.035,
+      "mean_wrist_peak_nm": 0.54,
+      "mean_sat_frac": 0.0,
+      "mean_max_z_drop_mm": 7.55,
+      "elapsed_s": 3.45,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.2,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.298,
+          "mean_sat_frac": 0.0
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.3,
+          "mean_sat_frac": 0.0
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.286,
+          "mean_sat_frac": 0.0
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.312,
+          "mean_sat_frac": 0.0
+        },
+        "4": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.3,
+          "mean_max_force_nm": 1.357,
+          "mean_sat_frac": 0.0001
+        }
+      }
+    },
+    "74v_191_fixed": {
+      "name": "74v_191_fixed",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 1.91,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 195,
+      "success_rate": 0.975,
+      "mean_len": 293.1,
+      "mean_dist_mm": 13.2,
+      "mean_max_force_nm": 1.273,
+      "mean_elbow_peak_nm": 1.047,
+      "mean_wrist_peak_nm": 0.555,
+      "mean_sat_frac": 0.0012,
+      "mean_max_z_drop_mm": 7.56,
+      "elapsed_s": 3.46,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.2,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.244,
+          "mean_sat_frac": 0.0008
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.256,
+          "mean_sat_frac": 0.001
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.27,
+          "mean_sat_frac": 0.0013
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.298,
+          "mean_sat_frac": 0.0015
+        },
+        "4": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.3,
+          "mean_max_force_nm": 1.298,
+          "mean_sat_frac": 0.0015
+        }
+      }
+    },
+    "5v_1348_fixed_90g": {
+      "name": "5v_1348_fixed_90g",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 1.348,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 195,
+      "success_rate": 0.975,
+      "mean_len": 293.1,
+      "mean_dist_mm": 13.2,
+      "mean_max_force_nm": 1.166,
+      "mean_elbow_peak_nm": 1.039,
+      "mean_wrist_peak_nm": 0.613,
+      "mean_sat_frac": 0.0057,
+      "mean_max_z_drop_mm": 7.61,
+      "elapsed_s": 3.49,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.2,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.156,
+          "mean_sat_frac": 0.0085
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.191,
+          "mean_sat_frac": 0.0037
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.165,
+          "mean_sat_frac": 0.0037
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.159,
+          "mean_sat_frac": 0.0056
+        },
+        "4": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.3,
+          "mean_max_force_nm": 1.161,
+          "mean_sat_frac": 0.0072
+        }
+      }
+    },
+    "5v_1348_dr_90g": {
+      "name": "5v_1348_dr_90g",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 1.348,
+        "fixed_forcerange": false,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 182,
+      "success_rate": 0.91,
+      "mean_len": 278.7,
+      "mean_dist_mm": 17.2,
+      "mean_max_force_nm": 1.045,
+      "mean_elbow_peak_nm": 0.976,
+      "mean_wrist_peak_nm": 0.584,
+      "mean_sat_frac": 0.0021,
+      "mean_max_z_drop_mm": 7.76,
+      "elapsed_s": 3.49,
+      "by_latency": {
+        "0": {
+          "success": 37,
+          "episodes": 40,
+          "success_rate": 0.925,
+          "mean_len": 284.9,
+          "mean_dist_mm": 17.0,
+          "mean_max_force_nm": 1.059,
+          "mean_sat_frac": 0.0034
+        },
+        "1": {
+          "success": 35,
+          "episodes": 40,
+          "success_rate": 0.875,
+          "mean_len": 274.9,
+          "mean_dist_mm": 18.5,
+          "mean_max_force_nm": 1.06,
+          "mean_sat_frac": 0.002
+        },
+        "2": {
+          "success": 37,
+          "episodes": 40,
+          "success_rate": 0.925,
+          "mean_len": 280.0,
+          "mean_dist_mm": 15.8,
+          "mean_max_force_nm": 1.039,
+          "mean_sat_frac": 0.0016
+        },
+        "3": {
+          "success": 37,
+          "episodes": 40,
+          "success_rate": 0.925,
+          "mean_len": 280.2,
+          "mean_dist_mm": 16.4,
+          "mean_max_force_nm": 1.032,
+          "mean_sat_frac": 0.0016
+        },
+        "4": {
+          "success": 36,
+          "episodes": 40,
+          "success_rate": 0.9,
+          "mean_len": 273.5,
+          "mean_dist_mm": 18.5,
+          "mean_max_force_nm": 1.032,
+          "mean_sat_frac": 0.0021
+        }
+      }
+    },
+    "5v_0876_peak65_90g": {
+      "name": "5v_0876_peak65_90g",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 0.876,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 182,
+      "success_rate": 0.91,
+      "mean_len": 277.5,
+      "mean_dist_mm": 16.0,
+      "mean_max_force_nm": 0.876,
+      "mean_elbow_peak_nm": 0.876,
+      "mean_wrist_peak_nm": 0.568,
+      "mean_sat_frac": 0.3383,
+      "mean_max_z_drop_mm": 8.2,
+      "elapsed_s": 3.34,
+      "by_latency": {
+        "0": {
+          "success": 38,
+          "episodes": 40,
+          "success_rate": 0.95,
+          "mean_len": 288.6,
+          "mean_dist_mm": 13.9,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.3163
+        },
+        "1": {
+          "success": 36,
+          "episodes": 40,
+          "success_rate": 0.9,
+          "mean_len": 276.1,
+          "mean_dist_mm": 16.5,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.3412
+        },
+        "2": {
+          "success": 36,
+          "episodes": 40,
+          "success_rate": 0.9,
+          "mean_len": 274.5,
+          "mean_dist_mm": 16.5,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.3326
+        },
+        "3": {
+          "success": 36,
+          "episodes": 40,
+          "success_rate": 0.9,
+          "mean_len": 274.1,
+          "mean_dist_mm": 16.5,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.3297
+        },
+        "4": {
+          "success": 36,
+          "episodes": 40,
+          "success_rate": 0.9,
+          "mean_len": 274.2,
+          "mean_dist_mm": 16.6,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.3719
+        }
+      }
+    },
+    "5v_0350_cont_90g": {
+      "name": "5v_0350_cont_90g",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 0.35,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 0,
+      "success_rate": 0.0,
+      "mean_len": 15.9,
+      "mean_dist_mm": 79.1,
+      "mean_max_force_nm": 0.35,
+      "mean_elbow_peak_nm": 0.35,
+      "mean_wrist_peak_nm": 0.35,
+      "mean_sat_frac": 0.9997,
+      "mean_max_z_drop_mm": 175.24,
+      "elapsed_s": 1.03,
+      "by_latency": {
+        "0": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 15.9,
+          "mean_dist_mm": 80.3,
+          "mean_max_force_nm": 0.35,
+          "mean_sat_frac": 0.9984
+        },
+        "1": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 15.9,
+          "mean_dist_mm": 79.4,
+          "mean_max_force_nm": 0.35,
+          "mean_sat_frac": 1.0
+        },
+        "2": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 15.9,
+          "mean_dist_mm": 78.6,
+          "mean_max_force_nm": 0.35,
+          "mean_sat_frac": 1.0
+        },
+        "3": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 16.0,
+          "mean_dist_mm": 78.6,
+          "mean_max_force_nm": 0.35,
+          "mean_sat_frac": 1.0
+        },
+        "4": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 16.0,
+          "mean_dist_mm": 78.3,
+          "mean_max_force_nm": 0.35,
+          "mean_sat_frac": 1.0
+        }
+      }
+    },
+    "47v_1267_fixed_90g": {
+      "name": "47v_1267_fixed_90g",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 1.267,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 195,
+      "success_rate": 0.975,
+      "mean_len": 293.1,
+      "mean_dist_mm": 13.2,
+      "mean_max_force_nm": 1.135,
+      "mean_elbow_peak_nm": 1.036,
+      "mean_wrist_peak_nm": 0.613,
+      "mean_sat_frac": 0.0083,
+      "mean_max_z_drop_mm": 7.62,
+      "elapsed_s": 3.42,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.2,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.134,
+          "mean_sat_frac": 0.0123
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.15,
+          "mean_sat_frac": 0.0055
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.131,
+          "mean_sat_frac": 0.0052
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.129,
+          "mean_sat_frac": 0.0075
+        },
+        "4": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.3,
+          "mean_max_force_nm": 1.13,
+          "mean_sat_frac": 0.0108
+        }
+      }
+    }
+  },
+  "dr_and_mass_ablation": {
+    "dr_full_90g_335": {
+      "name": "dr_full_90g_335",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 3.35,
+        "fixed_forcerange": false,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 195,
+      "success_rate": 0.975,
+      "mean_len": 293.1,
+      "mean_dist_mm": 13.2,
+      "mean_max_force_nm": 1.302,
+      "mean_elbow_peak_nm": 1.043,
+      "mean_wrist_peak_nm": 0.542,
+      "mean_sat_frac": 0.0,
+      "mean_max_z_drop_mm": 7.55,
+      "elapsed_s": 3.46,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.2,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.272,
+          "mean_sat_frac": 0.0
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.294,
+          "mean_sat_frac": 0.0
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.281,
+          "mean_sat_frac": 0.0
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.332,
+          "mean_sat_frac": 0.0
+        },
+        "4": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.3,
+          "mean_max_force_nm": 1.33,
+          "mean_sat_frac": 0.0
+        }
+      }
+    },
+    "no_domain_rand_90g": {
+      "name": "no_domain_rand_90g",
+      "config": {
+        "domain_rand": false,
+        "servo_rand": false,
+        "ball_noise": 0.0,
+        "forcerange_nm": 3.35,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 200,
+      "success_rate": 1.0,
+      "mean_len": 300.0,
+      "mean_dist_mm": 1.7,
+      "mean_max_force_nm": 2.263,
+      "mean_elbow_peak_nm": 1.927,
+      "mean_wrist_peak_nm": 1.16,
+      "mean_sat_frac": 0.0013,
+      "mean_max_z_drop_mm": 4.92,
+      "elapsed_s": 3.19,
+      "by_latency": {
+        "0": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 1.7,
+          "mean_max_force_nm": 2.374,
+          "mean_sat_frac": 0.0027
+        },
+        "1": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 1.7,
+          "mean_max_force_nm": 2.223,
+          "mean_sat_frac": 0.0007
+        },
+        "2": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 1.7,
+          "mean_max_force_nm": 2.284,
+          "mean_sat_frac": 0.0011
+        },
+        "3": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 1.7,
+          "mean_max_force_nm": 2.215,
+          "mean_sat_frac": 0.0012
+        },
+        "4": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 1.7,
+          "mean_max_force_nm": 2.22,
+          "mean_sat_frac": 0.0012
+        }
+      }
+    },
+    "max_latency_0_only": {
+      "name": "max_latency_0_only",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 3.35,
+        "fixed_forcerange": false,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 40,
+      "total_success": 39,
+      "success_rate": 0.975,
+      "mean_len": 293.1,
+      "mean_dist_mm": 14.4,
+      "mean_max_force_nm": 1.402,
+      "mean_elbow_peak_nm": 1.159,
+      "mean_wrist_peak_nm": 0.54,
+      "mean_sat_frac": 0.0,
+      "mean_max_z_drop_mm": 5.65,
+      "elapsed_s": 1.43,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 14.4,
+          "mean_max_force_nm": 1.402,
+          "mean_sat_frac": 0.0
+        }
+      }
+    },
+    "no_servo_rand_90g": {
+      "name": "no_servo_rand_90g",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": false,
+        "ball_noise": 1.0,
+        "forcerange_nm": 3.35,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 200,
+      "success_rate": 1.0,
+      "mean_len": 300.0,
+      "mean_dist_mm": 9.5,
+      "mean_max_force_nm": 2.907,
+      "mean_elbow_peak_nm": 2.224,
+      "mean_wrist_peak_nm": 1.293,
+      "mean_sat_frac": 0.0031,
+      "mean_max_z_drop_mm": 7.05,
+      "elapsed_s": 3.61,
+      "by_latency": {
+        "0": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 9.5,
+          "mean_max_force_nm": 2.802,
+          "mean_sat_frac": 0.0025
+        },
+        "1": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 9.5,
+          "mean_max_force_nm": 2.928,
+          "mean_sat_frac": 0.003
+        },
+        "2": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 9.5,
+          "mean_max_force_nm": 2.915,
+          "mean_sat_frac": 0.0031
+        },
+        "3": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 9.6,
+          "mean_max_force_nm": 2.941,
+          "mean_sat_frac": 0.0034
+        },
+        "4": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 9.4,
+          "mean_max_force_nm": 2.946,
+          "mean_sat_frac": 0.0037
+        }
+      }
+    },
+    "no_ball_noise_90g": {
+      "name": "no_ball_noise_90g",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 0.0,
+        "forcerange_nm": 3.35,
+        "fixed_forcerange": false,
+        "paddle_mass_g": 90
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 199,
+      "success_rate": 0.995,
+      "mean_len": 298.6,
+      "mean_dist_mm": 2.2,
+      "mean_max_force_nm": 1.27,
+      "mean_elbow_peak_nm": 1.038,
+      "mean_wrist_peak_nm": 0.511,
+      "mean_sat_frac": 0.0,
+      "mean_max_z_drop_mm": 7.09,
+      "elapsed_s": 3.11,
+      "by_latency": {
+        "0": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 1.7,
+          "mean_max_force_nm": 1.279,
+          "mean_sat_frac": 0.0
+        },
+        "1": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 1.9,
+          "mean_max_force_nm": 1.274,
+          "mean_sat_frac": 0.0
+        },
+        "2": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 1.9,
+          "mean_max_force_nm": 1.259,
+          "mean_sat_frac": 0.0
+        },
+        "3": {
+          "success": 40,
+          "episodes": 40,
+          "success_rate": 1.0,
+          "mean_len": 300.0,
+          "mean_dist_mm": 1.8,
+          "mean_max_force_nm": 1.266,
+          "mean_sat_frac": 0.0
+        },
+        "4": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.2,
+          "mean_dist_mm": 3.7,
+          "mean_max_force_nm": 1.271,
+          "mean_sat_frac": 0.0
+        }
+      }
+    },
+    "paddle_150g_335": {
+      "name": "paddle_150g_335",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 3.35,
+        "fixed_forcerange": false,
+        "paddle_mass_g": 150
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 195,
+      "success_rate": 0.975,
+      "mean_len": 293.0,
+      "mean_dist_mm": 13.2,
+      "mean_max_force_nm": 1.554,
+      "mean_elbow_peak_nm": 1.322,
+      "mean_wrist_peak_nm": 0.719,
+      "mean_sat_frac": 0.0,
+      "mean_max_z_drop_mm": 9.02,
+      "elapsed_s": 3.43,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.538,
+          "mean_sat_frac": 0.0
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.0,
+          "mean_max_force_nm": 1.547,
+          "mean_sat_frac": 0.0
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.545,
+          "mean_sat_frac": 0.0
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.579,
+          "mean_sat_frac": 0.0001
+        },
+        "4": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 292.9,
+          "mean_dist_mm": 13.3,
+          "mean_max_force_nm": 1.56,
+          "mean_sat_frac": 0.0001
+        }
+      }
+    },
+    "paddle_200g_335": {
+      "name": "paddle_200g_335",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 3.35,
+        "fixed_forcerange": false,
+        "paddle_mass_g": 200
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 194,
+      "success_rate": 0.97,
+      "mean_len": 291.6,
+      "mean_dist_mm": 13.5,
+      "mean_max_force_nm": 1.767,
+      "mean_elbow_peak_nm": 1.56,
+      "mean_wrist_peak_nm": 0.879,
+      "mean_sat_frac": 0.0,
+      "mean_max_z_drop_mm": 10.37,
+      "elapsed_s": 3.36,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.777,
+          "mean_sat_frac": 0.0
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.792,
+          "mean_sat_frac": 0.0
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.756,
+          "mean_sat_frac": 0.0
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.755,
+          "mean_sat_frac": 0.0001
+        },
+        "4": {
+          "success": 38,
+          "episodes": 40,
+          "success_rate": 0.95,
+          "mean_len": 286.0,
+          "mean_dist_mm": 14.8,
+          "mean_max_force_nm": 1.754,
+          "mean_sat_frac": 0.0001
+        }
+      }
+    },
+    "paddle_150g_5v_1348": {
+      "name": "paddle_150g_5v_1348",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 1.348,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 150
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 195,
+      "success_rate": 0.975,
+      "mean_len": 293.0,
+      "mean_dist_mm": 13.2,
+      "mean_max_force_nm": 1.311,
+      "mean_elbow_peak_nm": 1.276,
+      "mean_wrist_peak_nm": 0.767,
+      "mean_sat_frac": 0.021,
+      "mean_max_z_drop_mm": 9.23,
+      "elapsed_s": 3.37,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.31,
+          "mean_sat_frac": 0.0281
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.328,
+          "mean_sat_frac": 0.018
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.31,
+          "mean_sat_frac": 0.0174
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.304,
+          "mean_sat_frac": 0.0183
+        },
+        "4": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 292.9,
+          "mean_dist_mm": 13.3,
+          "mean_max_force_nm": 1.304,
+          "mean_sat_frac": 0.0232
+        }
+      }
+    },
+    "paddle_200g_5v_1348": {
+      "name": "paddle_200g_5v_1348",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 1.348,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 200
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 192,
+      "success_rate": 0.96,
+      "mean_len": 288.8,
+      "mean_dist_mm": 14.1,
+      "mean_max_force_nm": 1.347,
+      "mean_elbow_peak_nm": 1.346,
+      "mean_wrist_peak_nm": 0.887,
+      "mean_sat_frac": 0.1152,
+      "mean_max_z_drop_mm": 11.4,
+      "elapsed_s": 3.42,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.0,
+          "mean_max_force_nm": 1.345,
+          "mean_sat_frac": 0.1127
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.348,
+          "mean_sat_frac": 0.1051
+        },
+        "2": {
+          "success": 38,
+          "episodes": 40,
+          "success_rate": 0.95,
+          "mean_len": 286.1,
+          "mean_dist_mm": 14.5,
+          "mean_max_force_nm": 1.348,
+          "mean_sat_frac": 0.1074
+        },
+        "3": {
+          "success": 38,
+          "episodes": 40,
+          "success_rate": 0.95,
+          "mean_len": 285.9,
+          "mean_dist_mm": 14.7,
+          "mean_max_force_nm": 1.348,
+          "mean_sat_frac": 0.1152
+        },
+        "4": {
+          "success": 38,
+          "episodes": 40,
+          "success_rate": 0.95,
+          "mean_len": 285.9,
+          "mean_dist_mm": 14.9,
+          "mean_max_force_nm": 1.348,
+          "mean_sat_frac": 0.1354
+        }
+      }
+    },
+    "paddle_200g_5v_0876": {
+      "name": "paddle_200g_5v_0876",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 0.876,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 200
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 0,
+      "success_rate": 0.0,
+      "mean_len": 18.1,
+      "mean_dist_mm": 77.0,
+      "mean_max_force_nm": 0.876,
+      "mean_elbow_peak_nm": 0.876,
+      "mean_wrist_peak_nm": 0.805,
+      "mean_sat_frac": 0.9844,
+      "mean_max_z_drop_mm": 98.44,
+      "elapsed_s": 1.06,
+      "by_latency": {
+        "0": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 18.4,
+          "mean_dist_mm": 76.9,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.9899
+        },
+        "1": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 18.1,
+          "mean_dist_mm": 76.6,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.9833
+        },
+        "2": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 18.2,
+          "mean_dist_mm": 78.1,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.9831
+        },
+        "3": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 18.0,
+          "mean_dist_mm": 77.3,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.9831
+        },
+        "4": {
+          "success": 0,
+          "episodes": 40,
+          "success_rate": 0.0,
+          "mean_len": 17.8,
+          "mean_dist_mm": 76.2,
+          "mean_max_force_nm": 0.876,
+          "mean_sat_frac": 0.9828
+        }
+      }
+    },
+    "paddle_200g_74v_191": {
+      "name": "paddle_200g_74v_191",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 1.91,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 200
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 194,
+      "success_rate": 0.97,
+      "mean_len": 291.6,
+      "mean_dist_mm": 13.5,
+      "mean_max_force_nm": 1.668,
+      "mean_elbow_peak_nm": 1.568,
+      "mean_wrist_peak_nm": 0.897,
+      "mean_sat_frac": 0.0031,
+      "mean_max_z_drop_mm": 10.42,
+      "elapsed_s": 3.42,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.684,
+          "mean_sat_frac": 0.0043
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.703,
+          "mean_sat_frac": 0.0024
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.654,
+          "mean_sat_frac": 0.002
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.65,
+          "mean_sat_frac": 0.0031
+        },
+        "4": {
+          "success": 38,
+          "episodes": 40,
+          "success_rate": 0.95,
+          "mean_len": 286.0,
+          "mean_dist_mm": 14.8,
+          "mean_max_force_nm": 1.649,
+          "mean_sat_frac": 0.0037
+        }
+      }
+    },
+    "paddle_200g_12v_294": {
+      "name": "paddle_200g_12v_294",
+      "config": {
+        "domain_rand": true,
+        "servo_rand": true,
+        "ball_noise": 1.0,
+        "forcerange_nm": 2.94,
+        "fixed_forcerange": true,
+        "paddle_mass_g": 200
+      },
+      "latencies": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "episodes_per_latency": 40,
+      "seed0": 10000,
+      "total_episodes": 200,
+      "total_success": 194,
+      "success_rate": 0.97,
+      "mean_len": 291.6,
+      "mean_dist_mm": 13.5,
+      "mean_max_force_nm": 1.749,
+      "mean_elbow_peak_nm": 1.57,
+      "mean_wrist_peak_nm": 0.877,
+      "mean_sat_frac": 0.0001,
+      "mean_max_z_drop_mm": 10.37,
+      "elapsed_s": 3.42,
+      "by_latency": {
+        "0": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.761,
+          "mean_sat_frac": 0.0002
+        },
+        "1": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.1,
+          "mean_dist_mm": 13.1,
+          "mean_max_force_nm": 1.764,
+          "mean_sat_frac": 0.0001
+        },
+        "2": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.727,
+          "mean_sat_frac": 0.0002
+        },
+        "3": {
+          "success": 39,
+          "episodes": 40,
+          "success_rate": 0.975,
+          "mean_len": 293.0,
+          "mean_dist_mm": 13.2,
+          "mean_max_force_nm": 1.742,
+          "mean_sat_frac": 0.0002
+        },
+        "4": {
+          "success": 38,
+          "episodes": 40,
+          "success_rate": 0.95,
+          "mean_len": 286.0,
+          "mean_dist_mm": 14.8,
+          "mean_max_force_nm": 1.753,
+          "mean_sat_frac": 0.0002
+        }
+      }
+    }
+  }
+}

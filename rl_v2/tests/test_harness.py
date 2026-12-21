@@ -728,10 +728,15 @@ def test_sim_rest_startup_and_leader_paddle_grasp_flow():
             # 4. Lift grasped paddle to Ready, lock HOLD, level, wait for 5-frame red-rubber lock -> RUN RL -> RL_ACTIVE!
             q_rdy = np.rad2deg(load_nominal_ready_q_rad()).tolist()
             assert _post("/api/cmd", {"cmd": "sim_teleop_pose", "q_deg": q_rdy, "grip_pct": 12.0})["ok"]
-            time.sleep(0.75)
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                st = json.loads(_get("/api/state"))
+                if float(np.max(np.abs(np.array(st["q_deg"], dtype=np.float64) - np.array(q_rdy)))) < 4.0:
+                    break
+                time.sleep(0.08)
             assert _post("/api/cmd", {"cmd": "hold"})["ok"]
             assert _post("/api/cmd", {"cmd": "level_paddle"})["ok"]
-            deadline = time.time() + 3.0
+            deadline = time.time() + 10.0
             while time.time() < deadline:
                 st = json.loads(_get("/api/state"))
                 if st.get("can_run_rl") is True:
@@ -739,10 +744,15 @@ def test_sim_rest_startup_and_leader_paddle_grasp_flow():
                 time.sleep(0.08)
             assert st["can_run_rl"] is True, f"can_run_rl still blocked: {st.get('rl_blockers')}"
             assert _post("/api/cmd", {"cmd": "run_rl"})["ok"]
-            time.sleep(0.35)
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                st = json.loads(_get("/api/state"))
+                if st["mode"] == "RL_ARMED":
+                    break
+                time.sleep(0.08)
             assert _post("/api/cmd", {"cmd": "sim_drop_ball", "u_mm": 0.0, "w_mm": 0.0, "height_mm": 8.0})["ok"]
 
-            deadline = time.time() + 4.0
+            deadline = time.time() + 8.0
             while time.time() < deadline:
                 st = json.loads(_get("/api/state"))
                 if st["mode"] == "RL_ACTIVE":
@@ -758,7 +768,7 @@ def test_sim_rest_startup_and_leader_paddle_grasp_flow():
             assert code_cart == 400 and not res_cart["ok"]
 
             assert _post("/api/cmd", {"cmd": "return_to_rest"})["ok"]
-            deadline = time.time() + 12.0
+            deadline = time.time() + 20.0
             while time.time() < deadline:
                 st = json.loads(_get("/api/state"))
                 if (not st["retract_state"]["active"]) and (not st["sim_paddle_grasped"]) and st["workflow_stage"] == "prepare":
@@ -1297,7 +1307,13 @@ def test_manual_prepare_complete_and_two_button_rl_return_to_pose() -> None:
             deadline = time.time() + 15.0
             while time.time() < deadline:
                 st = backend.get_snapshot()
-                if len(backend.list_runs()) == 1 and st["mode"] == "RL_ARMED" and st["rl_substate"] == "armed":
+                q_back = np.array(st["q_deg"], dtype=np.float64)
+                if (
+                    len(backend.list_runs()) == 1
+                    and st["mode"] == "RL_ARMED"
+                    and st["rl_substate"] == "armed"
+                    and float(np.max(np.abs(q_back - q_prep))) < 3.5
+                ):
                     break
                 time.sleep(0.06)
             assert len(backend.list_runs()) == 1

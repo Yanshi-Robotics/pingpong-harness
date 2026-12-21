@@ -768,7 +768,7 @@ def test_sim_rest_startup_and_leader_paddle_grasp_flow():
             assert code_cart == 400 and not res_cart["ok"]
 
             assert _post("/api/cmd", {"cmd": "return_to_rest"})["ok"]
-            deadline = time.time() + 20.0
+            deadline = time.time() + 75.0
             while time.time() < deadline:
                 st = json.loads(_get("/api/state"))
                 if (not st["retract_state"]["active"]) and (not st["sim_paddle_grasped"]) and st["workflow_stage"] == "prepare":

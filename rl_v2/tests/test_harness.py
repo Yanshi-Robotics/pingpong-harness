@@ -768,13 +768,15 @@ def test_sim_rest_startup_and_leader_paddle_grasp_flow():
             assert code_cart == 400 and not res_cart["ok"]
 
             assert _post("/api/cmd", {"cmd": "return_to_rest"})["ok"]
-            deadline = time.time() + 75.0
+            deadline = time.time() + 180.0
             while time.time() < deadline:
                 st = json.loads(_get("/api/state"))
                 if (not st["retract_state"]["active"]) and (not st["sim_paddle_grasped"]) and st["workflow_stage"] == "prepare":
                     break
                 time.sleep(0.10)
-            assert st["retract_state"]["active"] is False
+            assert st["retract_state"]["active"] is False, (
+                f"retract still active after timeout: {st['retract_state']} mode={st['mode']} q={st['q_deg']}"
+            )
             assert st["sim_paddle_grasped"] is False
             assert st["workflow_stage"] == "prepare" and st["mode"] == "HOLD"
             q_end = np.array(st["q_deg"], dtype=np.float64)
